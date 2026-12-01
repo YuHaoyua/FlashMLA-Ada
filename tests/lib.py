@@ -97,7 +97,7 @@ class RawTestParamForDecode:
 @dataclasses.dataclass
 class Testcase:
     p: TestParam
-    dOut: torch.Tensor  # [s_q, h_q, d_v]
+    dOut: Optional[torch.Tensor]  # [s_q, h_q, d_v] when requested
     q: torch.Tensor     # [s_q, h_q, d_qk]
     kv: torch.Tensor    # [s_kv, h_kv, d_qk]
     indices: torch.Tensor   # [s_q, h_kv, topk]
@@ -126,15 +126,18 @@ def _randperm_batch(batch_size: int, perm_range: torch.Tensor, perm_size: int, p
     torch.use_deterministic_algorithms(False)
     return res
 
-def generate_testcase(t: TestParam) -> Testcase:
+def generate_testcase(t: TestParam, *, with_dout: bool = True) -> Testcase:
+    """The V4.1 forward-only suite draws its indices immediately after Q and KV."""
     kk.set_random_seed(t.seed)
     q = torch.randn((t.s_q, t.h_q, t.d_qk), dtype=torch.bfloat16)/10 + (random.random()-0.5)/10
     kv = torch.randn((t.s_kv, t.h_kv, t.d_qk), dtype=torch.bfloat16)/10 + (random.random()-0.5)/10
-    do = torch.randn((t.s_q, t.h_q, t.d_v), dtype=torch.bfloat16)/10 + (random.random()-0.5)/10
+    do = None
+    if with_dout:
+        do = torch.randn((t.s_q, t.h_q, t.d_v), dtype=torch.bfloat16)/10 + (random.random()-0.5)/10
+        do.clamp_(-10, 10)
 
     q.clamp_(-10, 10)
     kv.clamp_(-10, 10)
-    do.clamp_(-10, 10)
     
     invalid_indices_candidate = [-2147483648, -123456, -1, t.s_kv, 114514, 1919810, 2147480000, 2147483647]
     indices = _randperm_batch(t.s_q, torch.full((t.s_q, ), t.s_kv, dtype=torch.int32), t.topk, invalid_indices_candidate).view(t.s_q, t.h_kv, t.topk)
@@ -162,7 +165,8 @@ def generate_testcase(t: TestParam) -> Testcase:
 
     q = kk.non_contiguousify(q)
     kv = kk.non_contiguousify(kv)
-    do = kk.non_contiguousify(do)
+    if do is not None:
+        do = kk.non_contiguousify(do)
     indices = kk.non_contiguousify(indices)
 
     return Testcase(
@@ -241,7 +245,7 @@ class TestcaseForDecode:
     kv_scope: KVScope
     extra_kv_scope: Optional[KVScope]
 
-def generate_testcase_for_decode(t: TestParam) -> TestcaseForDecode:
+def generate_testcase_for_decode(t: TestParam, *, v41_suite: bool = False) -> TestcaseForDecode:
     kk.set_random_seed(t.seed)
     assert t.h_q % t.h_kv == 0
     assert t.decode is not None
@@ -275,7 +279,11 @@ def generate_testcase_for_decode(t: TestParam) -> TestcaseForDecode:
         block_table = torch.arange(b * max_seqlen_pad // block_size, dtype=torch.int32).view(b, max_seqlen_pad // block_size)
         block_table = block_table.view(-1)[torch.randperm(block_table.numel())].view(b, -1)
 
-        blocked_k = kk.gen_non_contiguous_randn_tensor((block_table.numel(), block_size, t.h_kv, t.d_qk)) / 10
+        shape = (block_table.numel(), block_size, t.h_kv, t.d_qk)
+        if v41_suite:
+            blocked_k = torch.randn(shape) * 0.1
+        else:
+            blocked_k = kk.gen_non_contiguous_randn_tensor(shape) / 10
         blocked_k.clamp_(min=-1.0, max=1.0)
     
         abs_indices = torch.empty((b, t.s_q, topk), dtype=torch.int32)
@@ -406,13 +414,14 @@ def count_flop_and_mem_vol_for_decode(p: TestParam, t: TestcaseForDecode) -> Flo
         return num_unique_tokens
 
     num_attended_tokens = get_num_attended_tokens(t.kv_scope) + (get_num_attended_tokens(t.extra_kv_scope) if t.extra_kv_scope is not None else 0)
-    num_retrieved_tokens = get_num_retrieved_tokens(t.kv_scope) + (get_num_retrieved_tokens(t.extra_kv_scope) if t.extra_kv_scope is not None else 0)
+    def cache_bytes(scope: KVScope) -> int:
+        return get_num_retrieved_tokens(scope) * scope.kvcache_layout.get_bytes_per_token()
+
 
     compute_flop = 2 * p.h_q * num_attended_tokens * (p.d_qk + p.d_v)
-    kv_token_size = 656 if p.d_qk == 576 else 576   # Assume FP8 KV Cache
     mem_vol = sum([
         2 * b * p.s_q * p.h_q * p.d_qk, # Q
-        num_retrieved_tokens * kv_token_size,   # K
+        cache_bytes(t.kv_scope) + (cache_bytes(t.extra_kv_scope) if t.extra_kv_scope is not None else 0),
         2 * b * p.s_q * p.h_q * p.d_v, # O
     ])
     return FlopsAndMemVolStatisticsForDecode(

@@ -17,6 +17,11 @@ class empty_suppress:
 def profiler_range_start_marker_kernel():
     pass
 
+@triton.jit
+def profiler_call_marker_kernel():
+    pass
+
+
 def _run_profiler_range_start_marker_kernel():
     profiler_range_start_marker_kernel[(1,)]()
 
@@ -29,6 +34,7 @@ class BenchKinetoRawResult:
     is_using_nsys: bool
     num_tests: int
     time_ranges: Dict[str, List[Tuple[float, float]]]
+    calls: List[List[Tuple[str, float, float]]] = dataclasses.field(default_factory=list)
 
     def _get_matched_kernel_name(self, name_substr: str, allow_no_match: bool = False, allow_multiple_match: bool = False) -> List[str]:
         matched_names = [name for name in self.time_ranges.keys() if name_substr in name]
@@ -101,7 +107,7 @@ class BenchKinetoRawResult:
 
 
 def bench_kineto(fn: Callable, num_tests: int = 30,
-                 flush_l2: bool = True) -> BenchKinetoRawResult:
+                 flush_l2: bool = True, *, capture_calls: bool = False) -> BenchKinetoRawResult:
     """
     Run `fn` for `num_tests` times under `bench_kineto` (CUPTI), and returns a BenchKinetoRawResult
     """
@@ -122,7 +128,11 @@ def bench_kineto(fn: Callable, num_tests: int = 30,
                 enable_nvtx_range = i == 1 and _ == num_tests-1
                 if enable_nvtx_range:
                     torch.cuda.nvtx.range_push("profile_target")
+                if capture_calls and not using_nsys:
+                    profiler_call_marker_kernel[(1,)]()
                 fn()
+                if capture_calls and not using_nsys:
+                    profiler_call_marker_kernel[(1,)]()
                 if enable_nvtx_range:
                     torch.cuda.nvtx.range_pop()
             if not using_nsys:
@@ -155,7 +165,19 @@ def bench_kineto(fn: Callable, num_tests: int = 30,
             kernel_times[kernel_name] = []
         kernel_times[kernel_name].append((event.time_range.start/1e6, event.time_range.end/1e6))
     
-    return BenchKinetoRawResult(False, num_tests, kernel_times)
+    calls = []
+    if capture_calls:
+        device_events = sorted((e for e in events if e.device_type == torch.autograd.DeviceType.CUDA),
+                               key=lambda e: e.time_range.start)
+        markers = [i for i, e in enumerate(device_events) if e.name == "profiler_call_marker_kernel"]
+        if len(markers) != 2 * num_tests:
+            raise RuntimeError(f"Expected {2 * num_tests} GPU call markers, captured {len(markers)}")
+        for start, stop in zip(markers[::2], markers[1::2]):
+            ops = [(e.name, e.time_range.start/1e6, e.time_range.end/1e6) for e in device_events[start+1:stop]]
+            if not ops:
+                raise RuntimeError("No GPU operations inside attention call")
+            calls.append(ops)
+    return BenchKinetoRawResult(False, num_tests, kernel_times, calls)
 
 @overload
 def bench_by_cuda_events(kernels: List[Callable], num_warmups_each: int, num_runs_each: int) -> List[float]: ...

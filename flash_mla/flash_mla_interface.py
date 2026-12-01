@@ -3,7 +3,7 @@ import dataclasses
 
 import torch
 
-import flash_mla.cuda as flash_mla_cuda
+from ._backend import backend, is_sm89
 
 @dataclasses.dataclass
 class FlashMLASchedMeta:
@@ -121,14 +121,13 @@ def flash_mla_with_kvcache(
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
 
+    new_config = None
     if not sched_meta.have_initialized:
         # Sanity check. We only perform sanity check during the first invocation to save CPU time.
         if indices_in_kvcache is not None:
             assert not causal, "causal must be False when indices_in_kvcache is not None (i.e. sparse attention is enabled)"
             
-        # Initialize the tile scheduler metadata during the first invocation.
-        sched_meta.have_initialized = True
-        sched_meta.config = FlashMLASchedMeta.Config(
+        new_config = FlashMLASchedMeta.Config(
             q.shape[0],
             q.shape[1],
             q.shape[2],
@@ -161,7 +160,7 @@ def flash_mla_with_kvcache(
         # Sparse attention
         assert not causal, "causal must be False when sparse attention is enabled"
         assert is_fp8_kvcache, "is_fp8_kvcache must be True when sparse attention is enabled"
-        out, lse, new_tile_scheduler_metadata, new_num_splits = flash_mla_cuda.sparse_decode_fwd(
+        out, lse, new_tile_scheduler_metadata, new_num_splits = backend(q).sparse_decode_fwd(
             q, k_cache, indices_in_kvcache, topk_length, attn_sink,
             sched_meta.tile_scheduler_metadata, sched_meta.num_splits,
             extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
@@ -171,7 +170,7 @@ def flash_mla_with_kvcache(
         # Dense attention
         assert indices_in_kvcache is None and attn_sink is None and extra_k_cache is None and extra_indices_in_kvcache is None and topk_length is None and extra_topk_length is None, "indices_in_kvcache, attn_sink, extra_k_cache, extra_indices_in_kvcache, topk_length and extra_topk_length must be None when dense attention is used."
         assert block_table is not None and cache_seqlens is not None, "block_table and cache_seqlens must be provided when dense attention is used."
-        out, lse, new_tile_scheduler_metadata, new_num_splits = flash_mla_cuda.dense_decode_fwd(
+        out, lse, new_tile_scheduler_metadata, new_num_splits = backend(q).dense_decode_fwd(
             q, k_cache, head_dim_v,
             cache_seqlens, block_table,
             softmax_scale, causal,
@@ -179,6 +178,9 @@ def flash_mla_with_kvcache(
         )
     sched_meta.tile_scheduler_metadata = new_tile_scheduler_metadata
     sched_meta.num_splits = new_num_splits
+    if new_config is not None:
+        sched_meta.config = new_config
+        sched_meta.have_initialized = True
     return (out, lse)
 
 
@@ -214,7 +216,7 @@ def flash_mla_sparse_fwd(
         - max_logits:  [s_q, h_q], float
         - lse: [s_q, h_q], float, log-sum-exp of attention scores
     """
-    results = flash_mla_cuda.sparse_prefill_fwd(
+    results = backend(q).sparse_prefill_fwd(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length
     )
     return results
@@ -248,7 +250,7 @@ def _flash_attn_varlen_forward(
         lse = torch.empty(num_qo_heads, qo_total_len, device=q.device, dtype=torch.float32).T
 
     workspace_buffer = torch.empty(32 * 1024 * 1024, dtype=torch.uint8, device=q.device)
-    flash_mla_cuda.dense_prefill_fwd(
+    backend(q).dense_prefill_fwd(
         workspace_buffer,
         q,
         k,
@@ -311,7 +313,7 @@ def _flash_attn_varlen_backward(
     if num_qo_heads != num_kv_heads:
         workspace_bytes += 2 * kv_total_len * num_qo_heads * (head_dim_qk + head_dim_vo)  # dKV_acc
     workspace_buffer = torch.empty(workspace_bytes, dtype=torch.uint8, device=q.device)
-    flash_mla_cuda.dense_prefill_bwd(
+    backend(q).dense_prefill_bwd(
         workspace_buffer,
         do,
         q,
@@ -394,6 +396,10 @@ def flash_attn_varlen_func(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     assert dropout_p == 0.0
     assert not deterministic
+    if is_sm89(q):
+        from .sm89_mha import varlen_attention
+        return varlen_attention(q, k, v, cu_seqlens_qo, cu_seqlens_kv, max_seqlen_qo,
+                                max_seqlen_kv, causal, softmax_scale, is_varlen)
     return FlashAttnVarlenFunc.apply(
         q, k, v,
         cu_seqlens_qo, cu_seqlens_kv, max_seqlen_qo, max_seqlen_kv,
@@ -412,12 +418,11 @@ def flash_attn_varlen_qkvpacked_func(
     deterministic: bool = False,
     is_varlen: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    assert dropout_p == 0.0
-    assert not deterministic
-    return FlashAttnVarlenFunc.apply(
+    return flash_attn_varlen_func(
         qkv[:, :, :head_dim_qk], qkv[:, :, head_dim_qk:head_dim_qk * 2], qkv[:, :, head_dim_qk * 2:],
         cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
-        causal, softmax_scale, is_varlen,
+        dropout_p=dropout_p, causal=causal, softmax_scale=softmax_scale,
+        deterministic=deterministic, is_varlen=is_varlen,
     )
 
 
@@ -435,10 +440,9 @@ def flash_attn_varlen_kvpacked_func(
     deterministic: bool = False,
     is_varlen: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    assert dropout_p == 0.0
-    assert not deterministic
-    return FlashAttnVarlenFunc.apply(
+    return flash_attn_varlen_func(
         q, kv[:, :, :head_dim_qk], kv[:, :, head_dim_qk:],
         cu_seqlens_qo, cu_seqlens_kv, max_seqlen_qo, max_seqlen_kv,
-        causal, softmax_scale, is_varlen,
+        dropout_p=dropout_p, causal=causal, softmax_scale=softmax_scale,
+        deterministic=deterministic, is_varlen=is_varlen,
     )

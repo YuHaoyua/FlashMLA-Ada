@@ -1,3 +1,4 @@
+import json
 import time
 import sys
 
@@ -10,46 +11,55 @@ import ref
 
 _counter = kk.Counter()
 
+def _check_prefill(p, t, answers, v41_suite):
+    out, max_logits, lse = answers
+    _, ref_out, ref_max, ref_lse = ref.ref_sparse_attn_fwd(p, t)
+    ref_lse[ref_lse == float("-inf")] = float("+inf")
+    # The V4.1 upstream suite includes amplified keys and uses different
+    # output tolerances for those tests. Keep the older suite's criteria.
+    amplified = v41_suite and p.k_amplifier_portion > 0
+    out_abs, out_rel = (1., 1.) if amplified else (8e-4, 3.01 / 128)
+    max_abs, max_rel = (1., 1.) if amplified else (1e-6, 2.01 / 65536)
+    lse_abs, lse_rel = (1e-5, 4.01 / 65536) if amplified else (1e-6, 2.01 / 65536)
+    return all((
+        kk.check_is_allclose("out", out.float(), ref_out, abs_tol=out_abs, rel_tol=out_rel,
+                             cos_diff_tol=1e-5 if v41_suite else 7e-6,
+                             dtype_for_cos_diff_calc=torch.float32 if v41_suite else torch.float64),
+        kk.check_is_allclose("max_logits", max_logits, ref_max, abs_tol=max_abs, rel_tol=max_rel),
+        kk.check_is_allclose("lse", lse, ref_lse, abs_tol=lse_abs, rel_tol=lse_rel),
+    ))
+
+
 @torch.inference_mode()
-def run_test(p: TestParam) -> bool:
+def run_test(p: TestParam, *, v41_suite: bool = False) -> bool:
     if p.seed == -1:
-        global _counter
         p.seed = _counter.next()
 
     print("================")
     print(f"Running on {p}")
     torch.cuda.empty_cache()
+    t = lib.generate_testcase(p, with_dout=not v41_suite)
 
-    t = lib.generate_testcase(p)
-    torch.cuda.synchronize()
-    
     def run_prefill():
         return lib.run_flash_mla_sparse_fwd(p, t)
-    
-    prefill_ans_out, prefill_ans_max_logits, prefill_ans_lse = run_prefill()
+
+    answers = run_prefill()
     torch.cuda.synchronize()
-
+    correct = not p.check_correctness or _check_prefill(p, t, answers, v41_suite)
     if p.num_runs > 0:
-        flops_and_mem_vol = lib.count_flop_and_mem_vol(p, t)
-        prefill_ans_time = kk.bench_kineto(run_prefill, num_tests=p.num_runs).get_kernel_time("sparse_attn_fwd")
-        prefill_flops = flops_and_mem_vol.fwd_flop/prefill_ans_time/1e12
-        prefill_mem_bw = flops_and_mem_vol.fwd_mem_vol/prefill_ans_time/1e12
-        print(f"Prefill:  {prefill_ans_time*1e6:4.0f} us, {prefill_flops:6.1f} TFlops, {prefill_mem_bw:4.2f} TBps")
-
-    if p.check_correctness:
-        torch.cuda.synchronize()
-        ref_out, ref_out_fp32, ref_max_logits, ref_lse = ref.ref_sparse_attn_fwd(p, t)
-        ref_lse[ref_lse == float("-inf")] = float("+inf")
-        torch.cuda.synchronize()
-
-        is_correct = True
-        is_correct &= kk.check_is_allclose("out", prefill_ans_out.float(), ref_out_fp32, abs_tol=8e-4, rel_tol=3.01/128, cos_diff_tol=7e-6)
-        is_correct &= kk.check_is_allclose("max_logits", prefill_ans_max_logits, ref_max_logits, abs_tol=1e-6, rel_tol=2.01/65536)
-        is_correct &= kk.check_is_allclose("lse", prefill_ans_lse, ref_lse, abs_tol=1e-6, rel_tol=2.01/65536)
-
-        return is_correct
-    else:
-        return True
+        counts = lib.count_flop_and_mem_vol(p, t)
+        profile = kk.bench_kineto(run_prefill, num_tests=p.num_runs, capture_calls=True)
+        if profile.is_using_nsys:
+            return correct
+        samples = [(max(end for _, _, end in call) - call[0][1]) * 1e6 for call in profile.calls]
+        seconds = sum(samples) * 1e-6 / len(samples)
+        if v41_suite:
+            print("SPARSE_RESULT", json.dumps(dict(seed=p.seed, sq=p.s_q, kv=p.s_kv, h=p.h_q,
+                  topk=p.topk, flops=counts.fwd_flop, samples_us=samples,
+                  kernel_names=[n for n, _, _ in profile.calls[0]])), flush=True)
+        print(f"Prefill:  {seconds*1e6:4.0f} us, {counts.fwd_flop/seconds/1e12:6.1f} TFlops, "
+              f"{counts.fwd_mem_vol/seconds/1e12:4.2f} TBps")
+    return correct
 
 
 if __name__ == '__main__':

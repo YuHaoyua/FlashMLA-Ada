@@ -2,7 +2,7 @@ from typing import Optional, Tuple
 
 import torch
 
-import flash_mla.cuda as flash_mla_cuda
+from ._backend import fused_backend
 
 
 def prefill(
@@ -68,7 +68,7 @@ def prefill(
         - lse: [s_q, h_q], float
         If a q token does not attend to any k token, then max_logits is -inf, lse is +inf, out is all zeros.
     """
-    results = flash_mla_cuda.fused_norm_rope_attn_rope_cast_fwd(
+    results = fused_backend(q).fused_norm_rope_attn_rope_cast_fwd(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
 
         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
@@ -146,7 +146,7 @@ def decode(
         - out_sf: [s_q, n_wv_group, wv_group_size * d_v / (32*4)], int32, scaling factor
         - lse: [s_q, h_q], float
     """
-    out_fp8, out_sf, lse = flash_mla_cuda.fused_norm_rope_attn_rope_cast_decode(
+    out_fp8, out_sf, lse = fused_backend(q).fused_norm_rope_attn_rope_cast_decode(
         q, k_cache, indices_in_kvcache, sm_scale, d_v,
         attn_sink, topk_length,
         extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
@@ -176,7 +176,7 @@ def permute_q_b_proj(
         - q_b_proj_permuted: [h_q*d_q, q_lora_rank], fp8_e4m3
         - scale_factors_permuted: [h_q*d_q, q_lora_rank/gran/4], int32
     """
-    return flash_mla_cuda.permute_q_b_proj(weight_and_sf[0], weight_and_sf[1], h_q, d_q)
+    return fused_backend(weight_and_sf[0]).permute_q_b_proj(weight_and_sf[0], weight_and_sf[1], h_q, d_q)
 
 
 def permute_wv_proj(
@@ -200,4 +200,4 @@ def permute_wv_proj(
         - wv_proj_permuted: the same shape as wv_proj, fp8_e4m3
         - scale_factors_permuted: [n_wv_groups, d_proj_out, wv_group_size * d_o/32/4], int32
     """
-    return flash_mla_cuda.permute_wv_proj(weight_and_sf[0], weight_and_sf[1], wv_group_size, d_o)
+    return fused_backend(weight_and_sf[0]).permute_wv_proj(weight_and_sf[0], weight_and_sf[1], wv_group_size, d_o)

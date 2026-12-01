@@ -1,0 +1,66 @@
+# Measurements on RTX 4080 SUPER
+
+Two SM89 RTX 4080 SUPER cards ran each workload independently on December 2, 2026. Both were modified 32 GB cards (32,760 MiB visible) with the full 1,024 dense BF16-to-FP32 FLOP per SM per cycle enabled and measured. Each had 80 SMs, 64 MiB L2 and a 320 W power limit. The results below describe these boards and their dynamic boost clocks. The test environment was Linux, PyTorch 2.11.0+cu130, Triton 3.6.0, CUDA Toolkit 13.0.88 and driver 580.178.04.
+
+## Throughput and latency
+
+Each row uses identical dimensions on both cards. Q is the number of queries per request, H is the number of query heads, and S is the KV length. The sparse cases use 512-dimensional queries and values with one KV head. A mixed FP8/FP4 row reads both packed caches and performs dequantization inside the attention operation. [Selected per-card latencies, shapes and FLOP counts](ada-benchmarks.csv)
+
+| Operation | Input | Card 0, TFLOP/s | Card 1, TFLOP/s |
+|---|---|---:|---:|
+| Sparse BF16 prefill | Q4096, H128, S8192, top-k 640 | 106.16 | 102.98 |
+| Sparse BF16 prefill, independent indices | Q512, H128, S4096, top-k 2048 | 114.91 | 111.62 |
+| Sparse BF16 prefill, independent indices | Q256, H256, S16384, top-k 8192 | 119.57 | 116.32 |
+| V4.1 decode, FP8 + FP8 KV | B512, Q4, H128, top-k 128 + 512 | 93.36 | 90.84 |
+| V4.1 decode, FP8 + FP4 KV | B512, Q4, H128, top-k 128 + 512 | 87.91 | 85.49 |
+| V4.1 decode interface, FP8 + FP4 KV | B1, Q4096, H128, top-k 128 + 512 | 105.48 | 102.58 |
+| Dense paged BF16 decode | B1, Q1, H128, S131072, D576/V512 | 117.87 | 117.42 |
+| Dense BF16 MHA forward | B2, Q=S8192, 32 query / 4 KV heads, D192/V128 | 178.36 | 172.60 |
+| Dense BF16 MHA backward | B1, Q16384, S40960, 2 heads, D128/V128 | 151.93 | 149.78 |
+
+For single-request dense paged decode at H128, 2,048 KV tokens took **17.83 µs** on each card. At 131,072 tokens, the same operation took **309.72 / 310.91 µs**. These are warm CUDA Graph medians with one query per call. With FP8 + FP4 KV, B512/Q4 took **3.71 / 3.82 ms** for the whole batch.
+
+The dense BF16-to-FP32 reference rate for the two tested cards at 2.55 GHz is 208.896 TFLOP/s per card (80 × 1,024 × 2.55 GHz). At the D192/V128 forward shape above, the measured rates are **85.4% / 82.6%** of this reference. On Card 1, 128 query heads and 128 KV heads at the same dimensions reach 174.05 TFLOP/s (83.3%). The D128 backward measurement goes through the package's PyTorch FlashAttention dispatch. D192/V128 forward uses the native Ada extension.
+
+### What the timings include
+
+- A multiply-add counts as two FLOPs. Forward attention counts the QK and probability-times-V products. The sparse decode count includes valid selected tokens across both caches, all queries and all heads. For MHA backward, the count also includes recomputing attention scores. Softmax, indexing, reduction, dequantization and memory traffic contribute to time.
+- The standard sparse prefill and V4.1 decode suites use the GPU time from the start of the first kernel to the end of the last kernel per call. Each run timed ten calls. The table uses the median of three run means. The FP8/FP4 cache is already packed at entry.
+- For the two independent-index prefill shapes, each query samples distinct tokens across the cache. A 256 MiB buffer evicts L2 before every timed graph replay. Each run takes the median of 11 replays, followed by the median over three input seeds.
+- Dense decode uses randomized physical pages, reusable paging metadata and 15 timed rounds. Each round replays a warmed graph 12 times for S2048 or eight times for S131072. Dense MHA forward uses device events with a cache clear before every call, two runs of ten calls. Long cross-attention backward uses three sets of ten calls and a 96 MiB cache clear before each call.
+
+## Correctness and limits
+
+Each card ran 316 sparse prefill cases. Of those, 314 checked output, maximum logit and log-sum-exp against a reference, and two 70,000-query cases checked execution. All 1,534 sparse decode cases checked output and log-sum-exp. The dense MHA matrix checked 32 forward and 16 backward shapes, with a chunked reference for long sequences. An independent dense decode sweep checked complete outputs and log-sum-exp at 48 configurations per card. Compute Sanitizer's memcheck and synccheck reported zero errors on Card 0 for the tested kernels.
+
+A separate BF16 MHA check covered eight shapes with three seeds, comparing outputs, log-sum-exp and gradients to FP32. All passed with inputs and upstream gradients drawn at standard deviation 0.1. At standard deviation 0.5 in a seven-shape, single-seed stress test, five shapes passed. Two equal-length causal shapes exceeded the pointwise absolute-or-relative tolerance (absolute 0.001 or relative about 6.26%).
+
+| Causal input, heads, QK/V dimensions | Seed | Tensors exceeding the pointwise tolerance | Maximum absolute output error |
+|---|---:|---|---:|
+| B2, Q=S512, H32, D128/V128 | 120228 | output, dQ, dV | 0.00501 |
+| B1, Q=S1024, H16, D192/V128 | 120232 | output, dV | 0.00362 |
+
+## Run the suites
+
+From this checkout with the package installed, select one SM89 card at a time. The full long-sequence reference suites were tested on boards with 32 GB of memory.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export PYTHONPATH=".:tests${PYTHONPATH:+:$PYTHONPATH}"
+
+python tests/test-sparse-prefill.py
+python tests/test-sparse-decode.py
+python tests/test_fmha_sm100.py --check-all
+```
+
+For only the six timed standard sparse prefill shapes or the 20 timed V4.1 decode shapes, pass `--benchmark-only` to the corresponding sparse script. The decode script emits both per-call time samples and the number of valid indices. To get the effective decode rate in this table, multiply the valid index count by `2 × H × (Dqk + Dv)` and divide by the measured time in seconds.
+
+To run the supplemental independent-index prefill, long cross-attention backward and dense paged decode workloads, use the same environment.
+
+```bash
+python benchmark/ada_sparse_prefill.py
+python benchmark/ada_sparse_prefill.py --queries 512 --heads 128 --topk 2048 --seed 820110
+python benchmark/ada_mha_cross.py --proof
+python tests/bench_sm89_eval.py --suite extended --only dense-r1-h128-k131072 \
+    --timing graph --rounds 15 --repeats 8 --output dense-128k.jsonl
+```

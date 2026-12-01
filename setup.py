@@ -2,8 +2,10 @@ import os
 from pathlib import Path
 from datetime import datetime
 import subprocess
+import re
 
 from setuptools import setup, find_packages
+import torch
 
 from torch.utils.cpp_extension import (
     BuildExtension,
@@ -51,8 +53,6 @@ def get_nvcc_thread_args():
     nvcc_threads = os.getenv("NVCC_THREADS") or "32"
     return ["--threads", nvcc_threads]
 
-subprocess.run(["git", "submodule", "update", "--init", "csrc/cutlass"])
-
 this_dir = os.path.dirname(os.path.abspath(__file__))
 
 if IS_WINDOWS:
@@ -60,9 +60,9 @@ if IS_WINDOWS:
 else:
     cxx_args = ["-O3", "-std=c++20", "-DNDEBUG", "-Wno-deprecated-declarations"]
 
-ext_modules = []
-ext_modules.append(
-    CUDAExtension(
+def native_extension():
+    subprocess.run(["git", "submodule", "update", "--init", "csrc/cutlass"])
+    return CUDAExtension(
         name="flash_mla.cuda",
         sources=[
             # API
@@ -170,7 +170,46 @@ ext_modules.append(
             Path(CUDA_HOME) / "targets" / "sbsa-linux" / "include" / "cccl",
         ],
     )
-)
+
+# Explicit selection also works on a wheel builder without a visible GPU.
+if "FLASH_MLA_SM89_ONLY" in os.environ:
+    sm89_only = is_flag_set("FLASH_MLA_SM89_ONLY")
+else:
+    sm89_only = torch.cuda.is_available() and all(
+        torch.cuda.get_device_capability(i) == (8, 9) for i in range(torch.cuda.device_count())
+    )
+
+def sm89_mha_extension():
+    kernel = Path("csrc/kernels/sm89/mha")
+    cutlass = Path(this_dir) / "csrc/cutlass/include"
+    return CUDAExtension(
+        name="flash_mla._sm89_mha",
+        sources=[str(kernel / "bindings.cpp"), str(kernel / "kernel.cu")],
+        include_dirs=[str(cutlass)],
+        extra_compile_args={
+            "cxx": cxx_args,
+            "nvcc": ["-O3", "-std=c++17", "--expt-relaxed-constexpr",
+                     "-gencode", "arch=compute_89,code=sm_89"],
+        },
+    )
+
+
+def can_build_sm89_mha():
+    nvcc = Path(CUDA_HOME or "") / "bin/nvcc"
+    if not (CUDA_HOME and nvcc.is_file() and torch.version.cuda and
+            (Path(this_dir) / "csrc/cutlass/include/cute/tensor.hpp").is_file()):
+        return False
+    match = re.search(r"release (\d+)\.", subprocess.check_output([str(nvcc), "--version"], text=True))
+    return bool(match and int(match[1]) >= 12 and match[1] == torch.version.cuda.split(".")[0])
+
+
+extensions = [] if sm89_only else [native_extension()]
+if is_flag_set("FLASH_MLA_BUILD_SM89_MHA"):
+    if not can_build_sm89_mha():
+        raise RuntimeError("SM89 MHA requires CUTLASS and CUDA 12+ nvcc matching PyTorch's CUDA major version")
+    extensions.append(sm89_mha_extension())
+elif sm89_only and "FLASH_MLA_BUILD_SM89_MHA" not in os.environ and can_build_sm89_mha():
+    extensions.append(sm89_mha_extension())
 
 try:
     cmd = ['git', 'rev-parse', '--short', 'HEAD']
@@ -185,6 +224,9 @@ setup(
     name="flash_mla",
     version="1.0.0" + rev,
     packages=find_packages(include=['flash_mla']),
-    ext_modules=ext_modules,
+    install_requires=["torch", "triton>=3.2"] if sm89_only else [],
+    license_files=["LICENSE", "csrc/kernels/sm89/mha/LICENSE", "csrc/kernels/sm89/mha/AUTHORS",
+                   "csrc/cutlass/LICENSE.txt"],
+    ext_modules=extensions,
     cmdclass={"build_ext": BuildExtension},
 )

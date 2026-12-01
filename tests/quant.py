@@ -169,14 +169,17 @@ def quantize_k_cache(
         result_k_data = result[:, :block_size*(d//2)].view(torch.uint8).view(num_blocks, block_size, d//2)
         result_k_scale = result[:, block_size*(d//2):].view(num_blocks, block_size, num_tiles)
 
-        x = input_k_cache.float()
-        amax = torch.nan_to_num(x.abs(), nan=float("inf")).view(num_blocks, block_size, num_tiles, tile_size).amax(dim=-1)   # A NaN element poisons the whole tile
-        scale = torch.clamp(amax / 6.0, 2.0**-9, 448.0).to(torch.float8_e4m3fn)     # Clamp to the e4m3 range first: torch maps overflow to NaN
-        scale = torch.where(torch.isinf(amax), torch.full_like(scale, float("nan")), scale)
-        codes = _quantize_to_e2m1(x.view(num_blocks, block_size, num_tiles, tile_size) / scale.float().unsqueeze(-1))
-        codes = codes.view(num_blocks, block_size, d)
-        result_k_data[:] = codes[..., 0::2] | (codes[..., 1::2] << 4)
-        result_k_scale[:] = scale
+        blocks_per_chunk = max(1, (1 << 22) // (block_size * d))
+        for b0 in range(0, num_blocks, blocks_per_chunk):
+            b1 = min(b0 + blocks_per_chunk, num_blocks)
+            x = input_k_cache[b0:b1].float()
+            amax = torch.nan_to_num(x.abs(), nan=float("inf")).view(b1 - b0, block_size, num_tiles, tile_size).amax(dim=-1)   # A NaN element poisons the whole tile
+            scale = torch.clamp(amax / 6.0, 2.0**-9, 448.0).to(torch.float8_e4m3fn)     # Clamp to the e4m3 range first: torch maps overflow to NaN
+            scale = torch.where(torch.isinf(amax), torch.full_like(scale, float("nan")), scale)
+            codes = _quantize_to_e2m1(x.view(b1 - b0, block_size, num_tiles, tile_size) / scale.float().unsqueeze(-1))
+            codes = codes.view(b1 - b0, block_size, d)
+            result_k_data[b0:b1] = codes[..., 0::2] | (codes[..., 1::2] << 4)
+            result_k_scale[b0:b1] = scale
 
         result = result.view(num_blocks, block_size, 1, -1)
         return result

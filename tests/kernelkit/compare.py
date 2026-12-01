@@ -16,19 +16,23 @@ def check_is_bitwise_equal(name: str, ans: torch.Tensor, ref: torch.Tensor, quie
         print(f"`{name}` mismatch: not bitwise equal. Mismatch count: {(ans != ref).sum().item()} out of {ans.numel()}")
     return is_bitwise_equal
 
-def get_cos_diff(ans: torch.Tensor, ref: torch.Tensor) -> float:
+def get_cos_diff(ans: torch.Tensor, ref: torch.Tensor, dtype: torch.dtype = torch.float64) -> float:
     """
     Calculate the cosine diff between two tensors
     Return a float if avoid_sync is False, else return a tensor
     """
-    ans, ref = ans.double(), ref.double()
+    ans, ref = ans.to(dtype), ref.to(dtype)
     if (ref*ref).sum().item() < 1e-12:
         return 0
     denominator = (ans*ans + ref*ref).sum().item()
     sim = 2 * (ans*ref).sum().item() / denominator
     return 1 - sim
 
-def check_is_allclose(name: str, ans: torch.Tensor, ref: torch.Tensor, abs_tol: float = 1e-5, rel_tol: float = 1e-2, cos_diff_tol: float = 1e-7, quiet: bool = False) -> bool:
+def check_is_allclose(
+    name: str, ans: torch.Tensor, ref: torch.Tensor,
+    abs_tol: float = 1e-5, rel_tol: float = 1e-2, cos_diff_tol: float = 1e-7,
+    quiet: bool = False, *, dtype_for_cos_diff_calc: torch.dtype = torch.float64,
+) -> bool:
     """
     Check if two tensors are close enough
     Return a bool if avoid_sync is False, else return a tensor
@@ -59,7 +63,7 @@ def check_is_allclose(name: str, ans: torch.Tensor, ref: torch.Tensor, abs_tol: 
     anomalies_check_passed &= deal_with_anomalies(float("-inf"))
     anomalies_check_passed &= deal_with_anomalies(float("nan"))
 
-    cos_diff = get_cos_diff(ans, ref)
+    cos_diff = get_cos_diff(ans, ref, dtype_for_cos_diff_calc)
     raw_abs_err = torch.abs(ans-ref)
     raw_rel_err = raw_abs_err / (torch.abs(ref)+(1e-6))
     rel_err = raw_rel_err.masked_fill(raw_abs_err<abs_tol, 0)

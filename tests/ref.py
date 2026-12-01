@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Optional, Tuple
 
 import torch
@@ -66,6 +67,34 @@ def ref_sparse_attn_decode(
     assert p.h_kv == 1
     assert p.decode is not None
     b = p.decode.b
+
+    # Each output row is independent. Bound the FP32 gather workspace even for
+    # large production batches and the single-request 4096-query benchmark.
+    topk_total = p.topk + (p.decode.extra_topk or 0)
+    chunk_rows = max(1, (1 << 25) // (topk_total * p.d_qk))
+    if b * p.s_q > chunk_rows:
+        outputs, lses = [], []
+        for start in range(0, b * p.s_q, chunk_rows):
+            stop = min(start + chunk_rows, b * p.s_q)
+            rows = torch.arange(start, stop, device=t.q.device)
+            batches, positions = rows // p.s_q, rows % p.s_q
+
+            def slice_scope(scope):
+                if scope is None:
+                    return None
+                lengths = None if scope.topk_length is None else scope.topk_length[batches]
+                return replace(scope, indices_in_kvcache=scope.indices_in_kvcache[batches, positions][:, None],
+                               topk_length=lengths)
+
+            part = replace(p, s_q=1, decode=replace(p.decode, b=stop - start))
+            data = replace(t, p=part, q=t.q[batches, positions][:, None], kv_scope=slice_scope(t.kv_scope),
+                           extra_kv_scope=slice_scope(t.extra_kv_scope))
+            rms = None if rms_norm_scale_factor is None else rms_norm_scale_factor[batches, positions][:, None]
+            out, lse = ref_sparse_attn_decode(part, data, rms)
+            outputs.append(out[:, 0])
+            lses.append(lse[:, :, 0])
+        return (torch.cat(outputs).view(b, p.s_q, p.h_q, p.d_v),
+                torch.cat(lses).view(b, p.s_q, p.h_q).transpose(1, 2))
 
     def process_kv_scope(kv_scope: KVScope) -> Tuple[torch.Tensor, torch.Tensor]:
         assert kv_scope.indices_in_kvcache is not None
