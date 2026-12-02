@@ -8,21 +8,21 @@ Each row uses identical dimensions on both cards. Q is the number of queries per
 
 | Operation | Input | Card 0, TFLOP/s | Card 1, TFLOP/s |
 |---|---|---:|---:|
-| Sparse BF16 prefill | Q4096, H128, S8192, top-k 640 | 106.16 | 102.98 |
+| Sparse BF16 prefill | Q4096, H128, S8192, top-k 640 | 106.05 | 103.20 |
 | Sparse BF16 prefill, independent indices | Q512, H128, S4096, top-k 2048 | 114.91 | 111.62 |
 | Sparse BF16 prefill, independent indices | Q256, H256, S16384, top-k 8192 | 119.57 | 116.32 |
-| V4.1 decode, FP8 + FP8 KV | B512, Q4, H128, top-k 128 + 512 | 93.36 | 90.84 |
-| V4.1 decode, FP8 + FP4 KV | B512, Q4, H128, top-k 128 + 512 | 87.91 | 85.49 |
-| V4.1 decode interface, FP8 + FP4 KV | B1, Q4096, H128, top-k 128 + 512 | 105.48 | 102.58 |
+| V4.1 decode, FP8 + FP8 KV | B512, Q4, H128, top-k 128 + 512 | 93.71 | 91.26 |
+| V4.1 decode, FP8 + FP4 KV | B512, Q4, H128, top-k 128 + 512 | 88.20 | 85.89 |
+| V4.1 decode interface, FP8 + FP4 KV | B1, Q4096, H128, top-k 128 + 512 | 105.77 | 102.79 |
 | Single-cache V4.1 FP8 decode (Gluon) | B64, Q1, H128, top-k 2048, D512/V512 | 86.33 | 83.78 |
 | Single-cache V3.2 FP8 decode (Gluon) | B64, Q1, H128, top-k 2048, D576/V512 | 69.22 | 67.24 |
 | Single-cache Q8_0 (672B) decode (Gluon) | B64, Q1, H64, top-k 2048, D576/V512 | 63.91 | 61.96 |
 | Medium-batch sparse BF16 prefill (Gluon) | Q64, H64, top-k 2048, D576/V512 | 92.89 | 89.79 |
-| Dense paged BF16 decode | B1, Q1, H128, S131072, D576/V512 | 117.87 | 117.42 |
+| Dense paged BF16 decode | B1, Q1, H128, S131072, D576/V512 | 119.65 | 119.04 |
 | Dense BF16 MHA forward | B2, Q=S8192, 32 query / 4 KV heads, D192/V128 | 178.36 | 172.60 |
 | Dense BF16 MHA backward | B1, Q16384, S40960, 2 heads, D128/V128 | 151.93 | 149.78 |
 
-For single-request dense paged decode at H128, 2,048 KV tokens took **17.83 µs** on each card. At 131,072 tokens, the same operation took **309.72 / 310.91 µs**. These are warm CUDA Graph medians with one query per call. With FP8 + FP4 KV, B512/Q4 took **3.71 / 3.82 ms** for the whole batch.
+For single-request dense paged decode at H128, 2,048 KV tokens took **17.83 / 17.81 µs** across Card 0 / Card 1. At 131,072 tokens, the same operation took **305.12 / 306.69 µs** (down from 309.72 / 310.91 µs after switching online softmax to `exp2`). These are warm CUDA Graph medians with one query per call. With FP8 + FP4 KV, B512/Q4 took **3.70 / 3.80 ms** for the whole batch.
 
 ### Single-cache quantized & medium-batch sparse prefill (CUDA Graph)
 
@@ -37,6 +37,14 @@ Measured with `python tests/bench_sm89.py --rounds 15 --repeats 12` (warm CUDA G
 | `q8-672` (672B, Gluon) | 64 | 64 | 2,048 | 285.6 | 294.6 | 2.06× |
 | `prefill` (BF16, Gluon) | 64 | 128 | 512 | 113.4 | 117.5 | 1.83× |
 | `prefill` (BF16, Gluon) | 64 | 64 | 2,048 | 196.5 | 203.3 | 2.98× |
+
+### Native SM89 FP8 (`m16n8k32.e4m3`) vs BF16-dequantization on V3.2 FP8 (656B)
+
+On these SM89 cards, dense `4096^3` FP8-to-FP32 GEMM reaches **339.1 TFLOP/s** in cuBLAS (1.86× BF16's 182.2 TFLOP/s) and **206.4 TFLOP/s** in Triton (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`). We evaluated replacing V3.2 FP8's BF16 dequantization with native FP8 Tensor Core MMA on Card 0 (CUDA Graph medians, `K = 2,048`):
+
+- **Small-batch warm L2** (`B1, H128` / `B4, H32`): Hybrid FP8 (`QK^T` in native E4M3, `PV` in BF16) reduced latency from **23.3 / 23.6 µs** to **18.5 / 18.4 µs** (+26%–28%). Under cold L2 (128 MiB eviction over a 131K-token cache), single-request `B1, H128` is bandwidth-bound (**32.8 µs** BF16-deq vs **31.7 µs** full FP8, +3.5%).
+- **Large-batch** (`B64–128, H128`): V3.2's four independent per-128-channel FP32 scales force four separate scaled `QK^T` products and four per-group `P`-scaling reductions in `PV`, neutralizing most MMA gains (**521.0 µs** Gluon BF16-deq vs **569.9–589.7 µs** FP8 at B64; **1032.4 µs** vs **983.5 µs** [+5%] at B128). By contrast, a single-scale-per-512-dim FP8 upper bound reaches **821.5 µs** (88.9 TFLOP/s, +26% at B128).
+- **Numerical accuracy**: BF16-dequantization achieves `max_abs <= 0.00018` (`rmse = 0.00003`), passing all outlier-amplified reference tests. Hybrid FP8 increases error ~5× (`max_abs = 0.00081`, `cos = 0.99993`) and full FP8 `QK+PV` increases error ~10× (`max_abs = 0.00167`, `cos = 0.99964`). FlashMLA-Ada therefore keeps exact BF16 dequantization as the default V3.2 FP8 path.
 
 The dense BF16-to-FP32 reference rate for the two tested cards at 2.55 GHz is 208.896 TFLOP/s per card (80 × 1,024 × 2.55 GHz). At the D192/V128 forward shape above, the measured rates are **85.4% / 82.6%** of this reference. On Card 1, 128 query heads and 128 KV heads at the same dimensions reach 174.05 TFLOP/s (83.3%). The D128 backward measurement goes through the package's PyTorch FlashAttention dispatch. D192/V128 forward uses the native Ada extension.
 
