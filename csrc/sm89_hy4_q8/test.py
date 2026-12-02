@@ -57,9 +57,12 @@ def main():
 
     cases = [
         # (name, T, H, cap, with_keys, ring, window, with_sink)
+        ("prefill_h64_idx", 64, 64, 2052, True, 0, 0, True),
         ("prefill_h32_idx", 64, 32, 2052, True, 0, 0, True),
         ("prefill_h16_idx", 64, 16, 2052, True, 0, 0, True),
         ("prefill_h32_ring", 64, 32, 2052, True, 2048, 0, True),
+        ("prefill_h32_swa", 64, 32, 512, False, 512, 512, True),
+        ("decode_h32_tiny", 1, 32, 16, True, 0, 0, False),
         ("verify_h32_idx", 4, 32, 2052, True, 0, 0, True),
         ("verify_h16_idx", 4, 16, 2052, True, 0, 0, True),
         ("decode_h32_idx", 1, 32, 2052, True, 0, 0, True),

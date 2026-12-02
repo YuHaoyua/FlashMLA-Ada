@@ -72,7 +72,7 @@ struct Modules {
                 !driver_ok(cuFuncSetAttribute(functions[i], CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                               specs[i].shared), "dynamic shared memory")) return false;
         }
-        std::fprintf(stderr, "Hy4 FlashMLA SM89 Q8 modules loaded on CUDA%d (_mla_kernel, _merge)\n", dev);
+        std::fprintf(stderr, "Hy4 FlashMLA SM89 Q8 modules loaded on CUDA%d (_quantized_mla_kernel, _mla_kernel, _merge)\n", dev);
         return ready = true;
     }
     bool launch(int i, int x, int y, int z, cudaStream_t stream, void **args) const {
@@ -225,8 +225,9 @@ extern "C" int hy4_flashmla_q8_v1(const float *q, const uint16_t *kv, const int 
     // Triton 3.6 includes two trailing scratch parameters (both zero-sized).
     void *unused = nullptr;
     if (splits == 1) {
+        // Gluon _quantized_mla_kernel: (Q, K0, I0, L0, Sink, Out, Lse, IS00, NP0, scale, ROWS, N0, unused, unused)
         const int kid = base;
-        void *args[] = {&qh, &kv, &index, &lengths, &sinks, &out, &lse, &stride, &t, &rows, &cap, &scale, &unused, &unused};
+        void *args[] = {&qh, &kv, &index, &lengths, &sinks, &out, &lse, &stride, &rows, &scale, &t, &cap, &unused, &unused};
         return b.modules->launch(kid, t, heads / specs[kid].bh, 1, stream, args) ? 0 : 5;
     }
     const int variant = splits == 4 ? 1 : splits == 16 ? 2 : 3;

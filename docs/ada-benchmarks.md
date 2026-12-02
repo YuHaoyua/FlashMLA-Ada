@@ -11,12 +11,12 @@ Each row uses identical dimensions on both cards. Q is the number of queries per
 | Sparse BF16 prefill | Q4096, H128, S8192, top-k 640 | 106.05 | 103.20 |
 | Sparse BF16 prefill, independent indices | Q512, H128, S4096, top-k 2048 | 114.91 | 111.62 |
 | Sparse BF16 prefill, independent indices | Q256, H256, S16384, top-k 8192 | 119.57 | 116.32 |
-| V4.1 decode, FP8 + FP8 KV | B512, Q4, H128, top-k 128 + 512 | 93.71 | 91.26 |
+| V4.1 decode, FP8 + FP8 KV | B512, Q4, H128, top-k 128 + 512 | 93.71 | 91.89 |
 | V4.1 decode, FP8 + FP4 KV | B512, Q4, H128, top-k 128 + 512 | 88.20 | 85.89 |
-| V4.1 decode interface, FP8 + FP4 KV | B1, Q4096, H128, top-k 128 + 512 | 105.77 | 102.79 |
+| V4.1 decode interface, FP8 + FP4 KV | B1, Q4096, H128, top-k 128 + 512 | 105.77 | 102.92 |
 | Single-cache V4.1 FP8 decode (Gluon) | B64, Q1, H128, top-k 2048, D512/V512 | 86.33 | 83.78 |
-| Single-cache V3.2 FP8 decode (Gluon) | B64, Q1, H128, top-k 2048, D576/V512 | 69.22 | 67.24 |
-| Single-cache Q8_0 (672B) decode (Gluon) | B64, Q1, H64, top-k 2048, D576/V512 | 63.91 | 61.96 |
+| Single-cache V3.2 FP8 decode (Gluon, dedup scales) | B64, Q1, H128, top-k 2048, D576/V512 | 77.07 | 67.24\* |
+| Single-cache Q8_0 (672B) decode (Gluon, dedup scales) | B64, Q1, H64, top-k 2048, D576/V512 | 69.91 | 61.96\* |
 | Medium-batch sparse BF16 prefill (Gluon) | Q64, H64, top-k 2048, D576/V512 | 92.89 | 89.79 |
 | Dense paged BF16 decode | B1, Q1, H128, S131072, D576/V512 | 119.65 | 119.04 |
 | Dense BF16 MHA forward | B2, Q=S8192, 32 query / 4 KV heads, D192/V128 | 178.36 | 172.60 |
@@ -32,11 +32,13 @@ Measured with `python tests/bench_sm89.py --rounds 15 --repeats 12` (warm CUDA G
 |---|---:|---:|---:|---:|---:|---:|
 | `v41-fp8` (528B, Gluon) | 64 | 128 | 2,048 | 398.0 | 410.1 | 2.05× |
 | `v32-fp8` (656B, BN64/w8) | 1 | 128 | 2,048 | 21.6 | 22.3 | 1.72× |
-| `v32-fp8` (656B, Gluon) | 64 | 128 | 2,048 | 527.4 | 542.9 | 1.66× |
+| `v32-fp8` (656B, Gluon) | 64 | 128 | 2,048 | 473.7 | 542.9\* | 1.84× |
 | `q8-672` (672B, FP16 Q) | 4 | 32 | 2,048 | 22.6 | 23.3 | 2.03× |
-| `q8-672` (672B, Gluon) | 64 | 64 | 2,048 | 285.6 | 294.6 | 2.06× |
+| `q8-672` (672B, Gluon) | 64 | 64 | 2,048 | 261.1 | 294.6\* | 2.25× |
 | `prefill` (BF16, Gluon) | 64 | 128 | 512 | 113.4 | 117.5 | 1.83× |
 | `prefill` (BF16, Gluon) | 64 | 64 | 2,048 | 196.5 | 203.3 | 2.98× |
+
+`\*` Card 0 reflects the 8× Gluon scale-load deduplication (`_repeat8` in `flash_mla/sm89_quantized.py`, cutting inner-loop scalar `ld.global` scale loads by 8×); Card 1 values for those two rows are from the preceding pre-dedup dual-card pass. In `csrc/sm89_hy4_q8/`, wiring this Gluon kernel into the `splits=1` path accelerated `T=64, H=32, K=2052` from **205.7 µs** to **136.9 µs** (1.50×) and `T=64, H=16, K=2052` from **151.9 µs** to **117.9 µs** (1.29×).
 
 ### Native SM89 FP8 (`m16n8k32.e4m3`) vs BF16-dequantization on V3.2 FP8 (656B)
 

@@ -14,9 +14,9 @@ device,operator,case,batch,queries,query_heads,kv_heads,qk_dim,value_dim,kv_toke
 1,sparse_prefill,independent_indices,1,512,128,1,512,512,4096,2048,cold_graph_256MiB,274877906944,2462.719917,111.615578
 1,sparse_prefill,independent_indices,1,256,256,1,512,512,16384,8192,cold_graph_256MiB,1099511627776,9452.544212,116.319120
 1,sparse_prefill,prefill_matrix,1,4096,128,1,512,512,8192,640,profile_kernel_span,687194767360,6659.423700,103.191327
-1,sparse_decode,FP8+FP8,512,4,128,1,512,512,256+2048,128+512,profile_kernel_span,331484233728,3632.300000,91.260147
+1,sparse_decode,FP8+FP8,512,4,128,1,512,512,256+2048,128+512,profile_kernel_span,331484233728,3607.500000,91.887521
 1,sparse_decode,FP8+FP4,512,4,128,1,512,512,256+2048,128+512,profile_kernel_span,326211993600,3798.000000,85.890467
-1,sparse_decode,FP8+FP4,1,4096,128,1,512,512,4096+4096,128+512,profile_kernel_span,687194767360,6685.600000,102.787299
+1,sparse_decode,FP8+FP4,1,4096,128,1,512,512,4096+4096,128+512,profile_kernel_span,687194767360,6676.700000,102.924314
 1,mha_fwd,full_attention,2,8192,128,128,192,128,8192,,cache_clear_cuda_events,10995116277760,63171.820640,174.050964
 1,mha_bwd,full_attention,2,8192,128,128,192,128,8192,,cache_clear_cuda_events,28587302322176,232248.987580,123.089029
 1,mha_fwd,full_attention,2,8192,32,4,192,128,8192,,cache_clear_cuda_events,2748779069440,15925.318430,172.604340
@@ -25,9 +25,9 @@ device,operator,case,batch,queries,query_heads,kv_heads,qk_dim,value_dim,kv_toke
 1,mha_bwd,noncausal_cross,1,16384,2,2,128,128,40960,,cache_clear_cuda_events_96MiB,1717986918400,11470.335960,149.776513
 0,sparse_decode,v41_fp8_single,64,1,128,1,512,512,8192,2048,warm_graph_12_replays,34359738368,398.0,86.331001
 1,sparse_decode,v41_fp8_single,64,1,128,1,512,512,8192,2048,warm_graph_12_replays,34359738368,410.1,83.783805
-0,sparse_decode,v32_fp8_single,64,1,128,1,576,512,8192,2048,warm_graph_12_replays,36507222016,527.4,69.221126
+0,sparse_decode,v32_fp8_single,64,1,128,1,576,512,8192,2048,warm_graph_12_replays,36507222016,473.7,77.068233
 1,sparse_decode,v32_fp8_single,64,1,128,1,576,512,8192,2048,warm_graph_12_replays,36507222016,542.9,67.244837
-0,sparse_decode,q8_672_single,64,1,64,1,576,512,8192,2048,warm_graph_12_replays,18253611008,285.6,63.913204
+0,sparse_decode,q8_672_single,64,1,64,1,576,512,8192,2048,warm_graph_12_replays,18253611008,261.1,69.910421
 1,sparse_decode,q8_672_single,64,1,64,1,576,512,8192,2048,warm_graph_12_replays,18253611008,294.6,61.960662
 0,sparse_prefill,medium_batch_gluon,1,64,64,1,576,512,8192,2048,warm_graph_12_replays,18253611008,196.5,92.893695
 1,sparse_prefill,medium_batch_gluon,1,64,64,1,576,512,8192,2048,warm_graph_12_replays,18253611008,203.3,89.786577

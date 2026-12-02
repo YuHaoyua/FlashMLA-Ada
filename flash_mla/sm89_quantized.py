@@ -11,28 +11,48 @@ from triton.experimental.gluon.language.nvidia.ampere import mma_v2
 
 
 @gluon.jit
+def _repeat8(x, LAYOUT: gl.constexpr, BN: gl.constexpr):
+    x2 = gl.reshape(gl.join(x, x), (BN, 128))
+    x4 = gl.reshape(gl.join(x2, x2), (BN, 256))
+    return gl.convert_layout(gl.reshape(gl.join(x4, x4), (BN, 512)), LAYOUT)
+
+
+@gluon.jit
 def _unpack_tile(K, token, valid, d, page_stride, PAGE: gl.constexpr, FORMAT: gl.constexpr,
                  LAYOUT: gl.constexpr, BN: gl.constexpr):
     t = gl.maximum(token, 0)
     page = K + (t // PAGE).to(gl.int64) * page_stride
     slot = (t % PAGE).to(gl.int64)
+    W: gl.constexpr = gl.num_warps()
+    SLD: gl.constexpr = BlockedLayout([1, 1], [4, 8], [W, 1], [1, 0])
+    SLD_ROW: gl.constexpr = SliceLayout(1, SLD)
     if FORMAT == 528:
         data = gl.load((page + slot * 512)[:, None] + d[None, :], valid[:, None], 0)
-        exponent = gl.load((page + PAGE * 512 + slot * 16)[:, None] + d[None, :] // 32, valid[:, None], 127)
-        bits = gl.where(exponent == 0, 0x00400000, exponent.to(gl.uint32) << 23)
-        scale = gl.where(exponent == 255, float("nan"), bits.to(gl.float32, bitcast=True))
+        g = gl.arange(0, 64, layout=gl.constexpr(SliceLayout(0, SLD)))
+        ep = gl.convert_layout(page + PAGE * 512 + slot * 16, SLD_ROW)
+        ev = gl.convert_layout(valid, SLD_ROW)
+        exp64 = gl.load(ep[:, None] + (g // 4)[None, :], ev[:, None], 127)
+        bits = gl.where(exp64 == 0, 0x00400000, exp64.to(gl.uint32) << 23)
+        sc64 = gl.where(exp64 == 255, float("nan"), bits.to(gl.float32, bitcast=True))
+        scale = _repeat8(sc64, LAYOUT, BN)
         return (data.to(gl.float8e4nv, bitcast=True).to(gl.float16).to(gl.float32) * scale).to(gl.bfloat16)
     elif FORMAT == 656:
         row = page + slot * 656
         data = gl.load(row[:, None] + d[None, :], valid[:, None], 0)
-        sf = (row + 512).to(gl.pointer_type(gl.float32))
-        scale = gl.load(sf[:, None] + (d // 128)[None, :], valid[:, None], 0.)
+        g = gl.arange(0, 64, layout=gl.constexpr(SliceLayout(0, SLD)))
+        sf = gl.convert_layout((row + 512).to(gl.pointer_type(gl.float32)), SLD_ROW)
+        sv = gl.convert_layout(valid, SLD_ROW)
+        sc64 = gl.load(sf[:, None] + (g // 16)[None, :], sv[:, None], 0.)
+        scale = _repeat8(sc64, LAYOUT, BN)
         return (data.to(gl.float8e4nv, bitcast=True).to(gl.float16).to(gl.float32) * scale).to(gl.bfloat16)
     elif FORMAT == 672:
         row = page + slot * 672
         data = gl.load(row[:, None] + d[None, :], valid[:, None], 0).to(gl.int8, bitcast=True)
-        sf = (row + 512).to(gl.pointer_type(gl.float16))
-        scale = gl.load(sf[:, None] + (d // 32)[None, :], valid[:, None], 0)
+        g = gl.arange(0, 64, layout=gl.constexpr(SliceLayout(0, SLD)))
+        sf = gl.convert_layout((row + 512).to(gl.pointer_type(gl.float16)), SLD_ROW)
+        sv = gl.convert_layout(valid, SLD_ROW)
+        sc64 = gl.load(sf[:, None] + (g // 4)[None, :], sv[:, None], 0)
+        scale = _repeat8(sc64, LAYOUT, BN)
         return data.to(gl.float16) * scale
     else:
         gl.static_assert(FORMAT == 288)
@@ -78,7 +98,7 @@ def _unpack_rope(K, token, valid, td, page_stride, PAGE: gl.constexpr, FORMAT: g
 
 @gluon.jit
 def _accumulate_cache(q_low, q_high, q_rope, tile, rot, K, I, L, b, acc, m, z, d, td, scale, pages, page_stride,
-                      PAGE: gl.constexpr, FORMAT: gl.constexpr, CAP: gl.constexpr, DIM: gl.constexpr,
+                      PAGE: gl.constexpr, FORMAT: gl.constexpr, CAP, DIM: gl.constexpr,
                       BH: gl.constexpr, BN: gl.constexpr, LD: gl.constexpr, MMA: gl.constexpr,
                       A: gl.constexpr, B: gl.constexpr, OUT_DTYPE: gl.constexpr):
     n = gl.arange(0, BN, layout=gl.constexpr(SliceLayout(1, LD)))
@@ -112,7 +132,7 @@ def _quantized_mla_kernel(Q, K0, I0, L0, K1, I1, L1, Sink, Out, Lse,
                           QS0, QS1, QS2, KS0, KS1, IS00, IS01, IS10, IS11, NP0, NP1, scale,
                           ROWS, SQ: gl.constexpr, H: gl.constexpr, DIM: gl.constexpr,
                           P0: gl.constexpr, P1: gl.constexpr, F0: gl.constexpr, F1: gl.constexpr,
-                          N0: gl.constexpr, N1: gl.constexpr, BH: gl.constexpr, BN: gl.constexpr,
+                          N0, N1, BH: gl.constexpr, BN: gl.constexpr,
                           ROW_GROUP: gl.constexpr):
     W: gl.constexpr = gl.num_warps()
     WM: gl.constexpr = BH // 16

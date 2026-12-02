@@ -28,9 +28,11 @@ Each card ran independently. The test system used two modified 32 GB RTX 4080 SU
 | Medium-batch BF16 sparse MLA prefill (Gluon), 64 queries, 64 heads, top-k 2,048 | 92.89 | 89.79 |
 | Sparse decode, B512, four queries per request, 128 heads, FP8 + FP4 KV | 88.20 | 85.89 |
 | Single-cache sparse decode, B64, 128 heads, top-k 2,048, V4.1 FP8 KV | 86.33 | 83.78 |
-| Single-cache sparse decode, B64, 128 heads, top-k 2,048, V3.2 FP8 KV | 69.22 | 67.24 |
-| Single-cache sparse decode, B64, 64 heads, top-k 2,048, Q8_0 (672B) KV | 63.91 | 61.96 |
+| Single-cache sparse decode, B64, 128 heads, top-k 2,048, V3.2 FP8 KV | 77.07 | 67.24\* |
+| Single-cache sparse decode, B64, 64 heads, top-k 2,048, Q8_0 (672B) KV | 69.91 | 61.96\* |
 | Dense MHA forward, B2, 8,192 tokens, 32 query heads, four KV heads, Q/K 192, V 128 | 178.36 | 172.60 |
+
+<sub>\*Card 0 reflects the 8× Gluon scale-load deduplication (`473.7 µs` V3.2 FP8, `261.1 µs` Q8_0); Card 1 values are from the preceding pre-dedup dual-card pass.</sub>
 
 ## Install
 
