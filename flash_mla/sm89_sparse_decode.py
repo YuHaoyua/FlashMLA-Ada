@@ -20,12 +20,12 @@ def _accumulate_scope(q_lo, q_hi, kv, index, length, npages, stride, scale, d, m
         v_hi = _load_kv(kv, page, slot, 0, valid, d + 256, stride, 0, 0, page_size, fmt, False)
         scores = tl.dot(q_lo, tl.trans(v_lo))
         scores = tl.dot(q_hi, tl.trans(v_hi), scores)
-        scores = tl.where(valid[None, :], scores * scale, -float("inf"))
+        scores = tl.where(valid[None, :], scores * (scale * 1.4426950408889634), -float("inf"))
 
         new_m = tl.maximum(m, tl.max(scores, 1))
         safe_m = tl.where(new_m == -float("inf"), 0., new_m)
-        alpha = tl.exp(m - safe_m)
-        p = tl.exp(scores - safe_m[:, None])
+        alpha = tl.exp2(m - safe_m)
+        p = tl.exp2(scores - safe_m[:, None])
         p_mma = p.to(v_lo.dtype)
         acc_lo = tl.dot(p_mma, v_lo, acc_lo * alpha[:, None])
         acc_hi = tl.dot(p_mma, v_hi, acc_hi * alpha[:, None])
@@ -66,7 +66,7 @@ def _dual_mla_kernel(Q, K0, I0, L0, K1, I1, L1, Sink, Out, Lse,
     m, z, acc_lo, acc_hi = _accumulate_scope(
         q_lo, q_hi, K1, I1 + b * IS10 + s * IS11, length, NP1, KS1, scale, d,
         m, z, acc_lo, acc_hi, P1, F1, BN)
-    gain, lse = _finish(m, z, Sink, heads, hmask)
+    gain, lse = _finish(m * 0.6931471805599453, z, Sink, heads, hmask)
     offset = row * HQ + heads
     dest = Out + offset[:, None] * 512 + d[None, :]
     tl.store(dest, acc_lo * gain[:, None], hmask[:, None])

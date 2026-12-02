@@ -66,6 +66,20 @@ def _load_kv(KV, page, slot, kh, valid, d, KS0, KS1, KS2,
     if FORMAT == 0:  # Unquantized dense decode or sparse prefill
         ptr = base + slot * KS1 + kh.to(tl.int64) * KS2
         return tl.load(ptr[:, None] + d[None, :], valid[:, None], 0)
+    elif FORMAT == 672:  # Q8_0 + FP16 RoPE: 512 int8, 16 FP16 scales (group 32), 64 FP16 RoPE
+        row = base + slot * 672
+        if TAIL:
+            rope = (row + 544).to(tl.pointer_type(tl.float16))
+            return tl.load(rope[:, None] + (d - 512)[None, :], valid[:, None], 0)
+        else:
+            # Load 8 scales once per 256-channel panel and dequantize in FP16
+            # (exact for int8 [-128..127] since FP16 represents integers up to 2048 losslessly).
+            codes = tl.load(row[:, None] + d[None, :], valid[:, None], 0).to(tl.int8, bitcast=True)
+            scales = (row + 512).to(tl.pointer_type(tl.float16))
+            groups = (tl.min(d, 0) // 32) + tl.arange(0, 8)
+            scale = tl.load(scales[:, None] + groups[None, :], valid[:, None], 0)
+            rows_n: tl.constexpr = codes.shape[0]
+            return (codes.to(tl.float16).reshape(rows_n, 8, 32) * scale[:, :, None]).reshape(rows_n, 256)
     elif FORMAT == 656:  # V3.2: FP8, four FP32 scales, then BF16 RoPE within the token
         row = base + slot * 656
         if TAIL:
@@ -165,6 +179,7 @@ def _mla_kernel(Q, KV, Index, Lengths, Sink, Out, Max, Sum,
     z = tl.full((BH,), 0., tl.float32)
     acc_lo = tl.full((BH, 256), 0., tl.float32)
     acc_hi = tl.full((BH, 256), 0., tl.float32)
+    scale_log2 = scale * 1.4426950408889634
     for i in range(count):
         n = (start + i) * BN + tl.arange(0, BN)
         if DENSE:
@@ -184,18 +199,19 @@ def _mla_kernel(Q, KV, Index, Lengths, Sink, Out, Max, Sum,
         if DIM == 576:
             k_rope = _load_kv(KV, page, slot, kh, valid, tail, KS0, KS1, KS2, PAGE, FORMAT, True)
             scores = tl.dot(q_rope, tl.trans(k_rope), scores)
-        scores = tl.where(valid[None, :], scores * scale, -float("inf"))
+        scores = tl.where(valid[None, :], scores * scale_log2, -float("inf"))
 
         new_m = tl.maximum(m, tl.max(scores, 1))
         safe_m = tl.where(new_m == -float("inf"), 0., new_m)
-        alpha = tl.exp(m - safe_m)
-        p = tl.exp(scores - safe_m[:, None])
+        alpha = tl.exp2(m - safe_m)
+        p = tl.exp2(scores - safe_m[:, None])
         p_mma = p.to(v_lo.dtype)
         acc_lo = tl.dot(p_mma, v_lo, acc_lo * alpha[:, None])
         acc_hi = tl.dot(p_mma, v_hi, acc_hi * alpha[:, None])
         z = z * alpha + tl.sum(p, 1)
         m = new_m
 
+    m = m * 0.6931471805599453
     offset = row * HQ + heads
     if PARTIAL:
         offset += tl.program_id(2).to(tl.int64) * rows * HQ
@@ -263,7 +279,7 @@ def _quantized_scope(q, cache, indices, lengths, formats):
         raise ValueError(f"Expected a KV cache with bytes per token in {formats}, got {fmt}")
     if cache.size(1) == 0 or cache.stride(1) != fmt:
         raise ValueError("Quantized KV pages must have a positive size and contiguous token rows")
-    alignment = {656: 4, 584: 2}.get(fmt, 1)
+    alignment = {656: 4, 584: 2, 672: 2}.get(fmt, 1)
     if cache.storage_offset() % alignment or cache.stride(0) % alignment:
         raise ValueError(f"This KV format requires {alignment}-byte aligned pages")
     return cache.view(torch.uint8), indices.unsqueeze(2), lengths, fmt
@@ -296,9 +312,13 @@ def _attention(q, scopes, scale, sink=None, *, dense=False, causal=False, return
     for scope, capacity in zip(scopes, capacities):
         # FP4 expands four values per lookup. A wider tile and eight warps
         # share its conversion work and amortize the partial-output traffic.
-        fp4 = scope[-1] == 288
-        bn = 64 if fp4 else 32
-        min_tokens = 2 * bn if fp4 and capacity > 256 else bn
+        # Q8_0 (672B) and long-window FP8 (656B/528B) also benefit from BN=64 + 8 warps.
+        fmt = scope[-1]
+        wide_tile = (fmt == 288
+                     or (fmt == 672 and capacity > 512)
+                     or (fmt == 656 and rows == 1 and capacity >= 1024))
+        bn = 64 if wide_tile else 32
+        min_tokens = 2 * bn if fmt == 288 and capacity > 256 else bn
         partitions.append((bn, max(1, min(target, triton.cdiv(capacity, min_tokens)))))
     total = sum(parts for _, parts in partitions)
     if total > 1:
@@ -310,11 +330,12 @@ def _attention(q, scopes, scale, sink=None, *, dense=False, causal=False, return
     with torch.cuda.device(q.device):
         for (kv, idx, lengths, fmt), n, (bn, parts) in zip(scopes, capacities, partitions):
             dest, m, z = (acc[offset], maxima[offset], sums[offset]) if total > 1 else (out, max_out, lse)
+            warps = 8 if (fmt in (288, 672) or (fmt == 656 and bn == 64)) else 4
             _mla_kernel[(rows, head_tiles, parts)](
                 q, kv, idx, lengths, sink, dest, m, z, *q.stride()[:3], *kv.stride()[:3],
                 *idx.stride()[:3], rows, kv.size(0), n, scale, sq, hq, group, dim, kv.size(1),
                 fmt, dense, causal, parts, total > 1, bh, bn, 0 < n <= parts * bn,
-                num_warps=8 if fmt == 288 else 4, num_stages=1,
+                num_warps=warps, num_stages=1,
             )
             offset += parts
         if total > 1:
@@ -362,18 +383,19 @@ def sparse_prefill_fwd(q, kv, indices, scale, dv, sink, lengths):
 
 def sparse_decode_fwd(q, cache, indices, lengths, sink, _metadata, _splits,
                       extra_cache, extra_indices, extra_lengths, dv, scale):
-    _check_query(q, 4, dv, (torch.bfloat16,))
+    is_q8 = cache.ndim == 4 and cache.size(-1) == 672
+    _check_query(q, 4, dv, (torch.float16,) if is_q8 else (torch.bfloat16,))
     _check_optional(sink, "attn_sink", q, q.size(2), torch.float32)
-    formats = (656,) if q.size(-1) == 576 else (584, 528)
+    formats = (656, 672) if q.size(-1) == 576 else (584, 528)
     primary = _quantized_scope(q, cache, indices, lengths, formats)
     scopes = [primary]
     if (extra_cache is None) != (extra_indices is None) or (extra_cache is None and extra_lengths is not None):
         raise ValueError("Extra indices and lengths require a matching extra KV cache and indices")
+    rows = q.size(0) * q.size(1)
+    fmt = primary[-1]
     if extra_cache is not None:
-        fmt = primary[-1]
         scopes.append(_quantized_scope(q, extra_cache, extra_indices, extra_lengths,
                                        (528, 288) if fmt == 528 else (fmt,)))
-        rows = q.size(0) * q.size(1)
         if fmt == 528 and rows and q.size(2) >= 32:
             from .sm89_sparse_decode import dual_decode, expanded_decode, split_decode
 
@@ -395,5 +417,14 @@ def sparse_decode_fwd(q, cache, indices, lengths, sink, _metadata, _splits,
                         return result
                 if rows >= 64:
                     return dual_decode(q, *scopes, scale, sink)
+    elif try_quantized is not None and fmt in (528, 656, 672) and rows and q.size(2) >= 32:
+        # Single-cache quantized decode/prefill: when enough CTAs exist to fill SMs,
+        # Gluon shared-memory KV tile reuse across QK^T and PV beats split-K Triton.
+        bh = 64 if q.size(2) >= 64 else 32
+        head_tiles = rows * triton.cdiv(q.size(2), bh)
+        if head_tiles >= 64 and indices.size(-1) >= 256:
+            result = try_quantized(q, primary, None, scale, sink)
+            if result is not None:
+                return result
     out, _, lse = _attention(q, scopes, scale, sink)
     return out, lse.transpose(1, 2), None, None

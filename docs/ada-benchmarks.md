@@ -14,11 +14,29 @@ Each row uses identical dimensions on both cards. Q is the number of queries per
 | V4.1 decode, FP8 + FP8 KV | B512, Q4, H128, top-k 128 + 512 | 93.36 | 90.84 |
 | V4.1 decode, FP8 + FP4 KV | B512, Q4, H128, top-k 128 + 512 | 87.91 | 85.49 |
 | V4.1 decode interface, FP8 + FP4 KV | B1, Q4096, H128, top-k 128 + 512 | 105.48 | 102.58 |
+| Single-cache V4.1 FP8 decode (Gluon) | B64, Q1, H128, top-k 2048, D512/V512 | 86.33 | 83.78 |
+| Single-cache V3.2 FP8 decode (Gluon) | B64, Q1, H128, top-k 2048, D576/V512 | 69.22 | 67.24 |
+| Single-cache Q8_0 (672B) decode (Gluon) | B64, Q1, H64, top-k 2048, D576/V512 | 63.91 | 61.96 |
+| Medium-batch sparse BF16 prefill (Gluon) | Q64, H64, top-k 2048, D576/V512 | 92.89 | 89.79 |
 | Dense paged BF16 decode | B1, Q1, H128, S131072, D576/V512 | 117.87 | 117.42 |
 | Dense BF16 MHA forward | B2, Q=S8192, 32 query / 4 KV heads, D192/V128 | 178.36 | 172.60 |
 | Dense BF16 MHA backward | B1, Q16384, S40960, 2 heads, D128/V128 | 151.93 | 149.78 |
 
 For single-request dense paged decode at H128, 2,048 KV tokens took **17.83 µs** on each card. At 131,072 tokens, the same operation took **309.72 / 310.91 µs**. These are warm CUDA Graph medians with one query per call. With FP8 + FP4 KV, B512/Q4 took **3.71 / 3.82 ms** for the whole batch.
+
+### Single-cache quantized & medium-batch sparse prefill (CUDA Graph)
+
+Measured with `python tests/bench_sm89.py --rounds 15 --repeats 12` (warm CUDA Graph medians against pre-dequantized PyTorch memory-efficient attention / batched matmul):
+
+| Mode | Rows | H | K | Card 0 (µs) | Card 1 (µs) | Speedup vs PyTorch (Card 0) |
+|---|---:|---:|---:|---:|---:|---:|
+| `v41-fp8` (528B, Gluon) | 64 | 128 | 2,048 | 398.0 | 410.1 | 2.05× |
+| `v32-fp8` (656B, BN64/w8) | 1 | 128 | 2,048 | 21.6 | 22.3 | 1.72× |
+| `v32-fp8` (656B, Gluon) | 64 | 128 | 2,048 | 527.4 | 542.9 | 1.66× |
+| `q8-672` (672B, FP16 Q) | 4 | 32 | 2,048 | 22.6 | 23.3 | 2.03× |
+| `q8-672` (672B, Gluon) | 64 | 64 | 2,048 | 285.6 | 294.6 | 2.06× |
+| `prefill` (BF16, Gluon) | 64 | 128 | 512 | 113.4 | 117.5 | 1.83× |
+| `prefill` (BF16, Gluon) | 64 | 64 | 2,048 | 196.5 | 203.3 | 2.98× |
 
 The dense BF16-to-FP32 reference rate for the two tested cards at 2.55 GHz is 208.896 TFLOP/s per card (80 × 1,024 × 2.55 GHz). At the D192/V128 forward shape above, the measured rates are **85.4% / 82.6%** of this reference. On Card 1, 128 query heads and 128 KV heads at the same dimensions reach 174.05 TFLOP/s (83.3%). The D128 backward measurement goes through the package's PyTorch FlashAttention dispatch. D192/V128 forward uses the native Ada extension.
 

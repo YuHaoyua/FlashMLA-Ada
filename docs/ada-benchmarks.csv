@@ -23,3 +23,11 @@ device,operator,case,batch,queries,query_heads,kv_heads,qk_dim,value_dim,kv_toke
 1,dense_decode,bf16_paged,1,1,128,1,576,512,2048,,warm_graph_12_replays,570425344,17.834667,31.984076
 1,dense_decode,bf16_paged,1,1,128,1,576,512,131072,,warm_graph_8_replays,36507222016,310.912013,117.419786
 1,mha_bwd,noncausal_cross,1,16384,2,2,128,128,40960,,cache_clear_cuda_events_96MiB,1717986918400,11470.335960,149.776513
+0,sparse_decode,v41_fp8_single,64,1,128,1,512,512,8192,2048,warm_graph_12_replays,34359738368,398.0,86.331001
+1,sparse_decode,v41_fp8_single,64,1,128,1,512,512,8192,2048,warm_graph_12_replays,34359738368,410.1,83.783805
+0,sparse_decode,v32_fp8_single,64,1,128,1,576,512,8192,2048,warm_graph_12_replays,36507222016,527.4,69.221126
+1,sparse_decode,v32_fp8_single,64,1,128,1,576,512,8192,2048,warm_graph_12_replays,36507222016,542.9,67.244837
+0,sparse_decode,q8_672_single,64,1,64,1,576,512,8192,2048,warm_graph_12_replays,18253611008,285.6,63.913204
+1,sparse_decode,q8_672_single,64,1,64,1,576,512,8192,2048,warm_graph_12_replays,18253611008,294.6,61.960662
+0,sparse_prefill,medium_batch_gluon,1,64,64,1,576,512,8192,2048,warm_graph_12_replays,18253611008,196.5,92.893695
+1,sparse_prefill,medium_batch_gluon,1,64,64,1,576,512,8192,2048,warm_graph_12_replays,18253611008,203.3,89.786577

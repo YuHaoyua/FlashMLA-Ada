@@ -88,30 +88,32 @@ class AdaAttention(unittest.TestCase):
                 close(lse, lse_ref, stats=True)
 
     def test_tiled_prefill_grouped_strides(self):
-        rows, hk, group, dim = 128, 2, 33, 576
-        q = (torch.randn(rows, hk * group, dim + 8) * .2)[..., :dim]
-        kv = (torch.randn(59, hk, dim + 8) * .2)[..., :dim]
-        indices = torch.full((rows, hk, 520), -1, dtype=torch.int32)[..., 1:514]
-        indices[..., :17] = torch.randint(59, (rows, hk, 17), dtype=torch.int32)
-        lengths = torch.tensor([513, 8, 0, 3] * (rows // 4), dtype=torch.int32)
-        sink = torch.linspace(-2., 2., hk * group, dtype=torch.float32)
-        # Last-dimension padding and the two index head strides are observable.
-        out, maxima, lse = flash_mla.flash_mla_sparse_fwd(q, kv, indices, .125, attn_sink=sink,
-                                                          topk_length=lengths)
-        for row, count in enumerate((17, 8, 0, 3)):
-            for head in range(hk):
-                h = slice(head * group, (head + 1) * group)
-                if not count:
-                    self.assertTrue((out[row, h] == 0).all() and maxima[row, h].isneginf().all()
-                                    and lse[row, h].isposinf().all())
-                    continue
-                values = kv[indices[row, head, :count].long(), head].float()
-                scores = q[row, h].float() @ values.T * .125
-                ref_lse = scores.logsumexp(-1)
-                weights = scores.softmax(-1) * (1. / (1. + (sink[h] - ref_lse).exp()))[:, None]
-                close(out[row, h], weights @ values[:, :512])
-                close(maxima[row, h], scores.max(-1).values, stats=True)
-                close(lse[row, h], ref_lse, stats=True)
+        for rows in (64, 128):
+            with self.subTest(rows=rows):
+                hk, group, dim = 2, 33, 576
+                q = (torch.randn(rows, hk * group, dim + 8) * .2)[..., :dim]
+                kv = (torch.randn(59, hk, dim + 8) * .2)[..., :dim]
+                indices = torch.full((rows, hk, 520), -1, dtype=torch.int32)[..., 1:514]
+                indices[..., :17] = torch.randint(59, (rows, hk, 17), dtype=torch.int32)
+                lengths = torch.tensor([513, 8, 0, 3] * (rows // 4), dtype=torch.int32)
+                sink = torch.linspace(-2., 2., hk * group, dtype=torch.float32)
+                # Last-dimension padding and the two index head strides are observable.
+                out, maxima, lse = flash_mla.flash_mla_sparse_fwd(q, kv, indices, .125, attn_sink=sink,
+                                                                  topk_length=lengths)
+                for row, count in enumerate((17, 8, 0, 3)):
+                    for head in range(hk):
+                        h = slice(head * group, (head + 1) * group)
+                        if not count:
+                            self.assertTrue((out[row, h] == 0).all() and maxima[row, h].isneginf().all()
+                                            and lse[row, h].isposinf().all())
+                            continue
+                        values = kv[indices[row, head, :count].long(), head].float()
+                        scores = q[row, h].float() @ values.T * .125
+                        ref_lse = scores.logsumexp(-1)
+                        weights = scores.softmax(-1) * (1. / (1. + (sink[h] - ref_lse).exp()))[:, None]
+                        close(out[row, h], weights @ values[:, :512])
+                        close(maxima[row, h], scores.max(-1).values, stats=True)
+                        close(lse[row, h], ref_lse, stats=True)
 
     def test_prefill_wide_query_tile(self):
         # Broadcast Q across rows; each row still has its own mutable length.
@@ -321,6 +323,60 @@ class AdaAttention(unittest.TestCase):
         flash_mla.flash_mla_with_kvcache(q, kv, None, None, 512, *meta,
                                          indices=idx[..., :1], is_fp8_kvcache=True)
         self.assertTrue(meta[0].have_initialized)
+
+    def test_q8_672_sparse_decode(self):
+        # Q8_0 + FP16 RoPE (672 bytes/token): 512 int8 + 16 FP16 scales (group 32) + 64 FP16 RoPE.
+        for page, hq, sq, topk, with_sink, with_lengths in [
+            (1, 16, 1, 31, False, False),
+            (1, 16, 4, 512, True, True),
+            (1, 32, 64, 2052, True, True),
+            (64, 32, 2, 193, True, True),
+            (64, 64, 1, 1024, False, True),
+            (64, 64, 64, 512, True, True),
+        ]:
+            with self.subTest(page=page, hq=hq, sq=sq, topk=topk, sink=with_sink):
+                b = 1 if sq >= 64 else 2
+                n_pages = max(4, (topk + 128 + page - 1) // page)
+                n_tokens = n_pages * page
+                kv_f = torch.randn(n_tokens, 576, dtype=torch.float32) * 0.25
+                nope = kv_f[:, :512].view(n_tokens, 16, 32)
+                amax = nope.abs().amax(dim=-1).clamp_min(1e-6)
+                scales = (amax / 127.0).to(torch.float16)
+                codes = torch.round(nope / scales.float().unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+                rope = kv_f[:, 512:].to(torch.float16)
+                raw = torch.empty((n_tokens, 672), dtype=torch.uint8)
+                raw[:, :512] = codes.view(n_tokens, 512).view(torch.uint8)
+                raw[:, 512:544] = scales.view(torch.uint8)
+                raw[:, 544:672] = rope.view(torch.uint8)
+                cache = raw.view(n_pages, page, 1, 672)
+                deq = torch.cat([
+                    (codes.float() * scales.float().unsqueeze(-1)).view(n_tokens, 512),
+                    rope.float(),
+                ], dim=-1)
+                q = torch.randn(b, sq, hq, 576, dtype=torch.float16) * 0.25
+                idx = torch.randint(0, n_tokens, (b, sq, topk), dtype=torch.int32)
+                idx[0, 0, -1] = -1
+                lengths = torch.tensor([max(1, topk - 5), topk][:b], dtype=torch.int32) if with_lengths else None
+                sink = torch.linspace(-2.0, 2.0, hq, dtype=torch.float32) if with_sink else None
+                scale = 576 ** -0.5
+                o, lse = decode(q, cache, None, None, indices=idx, is_fp8_kvcache=True,
+                                softmax_scale=scale, attn_sink=sink, topk_length=lengths)
+                self.assertEqual(o.shape, (b, sq, hq, 512))
+                self.assertEqual(o.dtype, torch.float16)
+                for bi in range(b):
+                    lim = int(lengths[bi]) if lengths is not None else topk
+                    for si in range(min(sq, 4)):
+                        row_idx = idx[bi, si, :lim]
+                        valid = row_idx >= 0
+                        k_sel = deq[row_idx[valid].long()]
+                        logits = (q[bi, si].float() @ k_sel.T) * scale
+                        ref_lse = logits.logsumexp(-1)
+                        p = logits.softmax(-1)
+                        if sink is not None:
+                            p = p * torch.sigmoid(ref_lse - sink).unsqueeze(-1)
+                        ref_o = p @ k_sel[:, :512]
+                        close(o[bi, si], ref_o)
+                        close(lse[bi, :, si], ref_lse, stats=True)
 
     def test_qkvpacked_and_empty_mha(self):
         cu = torch.tensor([0, 2, 2, 5], dtype=torch.int32)

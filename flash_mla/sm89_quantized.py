@@ -1,4 +1,4 @@
-"""Mixed-format MLA on Ada. A CTA shares each dequantized tile across query heads and both products."""
+"""Mixed- and single-format quantized MLA on Ada. A CTA shares each dequantized tile across query heads and both products."""
 
 import torch
 import triton
@@ -22,6 +22,18 @@ def _unpack_tile(K, token, valid, d, page_stride, PAGE: gl.constexpr, FORMAT: gl
         bits = gl.where(exponent == 0, 0x00400000, exponent.to(gl.uint32) << 23)
         scale = gl.where(exponent == 255, float("nan"), bits.to(gl.float32, bitcast=True))
         return (data.to(gl.float8e4nv, bitcast=True).to(gl.float16).to(gl.float32) * scale).to(gl.bfloat16)
+    elif FORMAT == 656:
+        row = page + slot * 656
+        data = gl.load(row[:, None] + d[None, :], valid[:, None], 0)
+        sf = (row + 512).to(gl.pointer_type(gl.float32))
+        scale = gl.load(sf[:, None] + (d // 128)[None, :], valid[:, None], 0.)
+        return (data.to(gl.float8e4nv, bitcast=True).to(gl.float16).to(gl.float32) * scale).to(gl.bfloat16)
+    elif FORMAT == 672:
+        row = page + slot * 672
+        data = gl.load(row[:, None] + d[None, :], valid[:, None], 0).to(gl.int8, bitcast=True)
+        sf = (row + 512).to(gl.pointer_type(gl.float16))
+        scale = gl.load(sf[:, None] + (d // 32)[None, :], valid[:, None], 0)
+        return data.to(gl.float16) * scale
     else:
         gl.static_assert(FORMAT == 288)
         byte = gl.arange(0, 256, layout=gl.constexpr(SliceLayout(0, LAYOUT)))
@@ -51,10 +63,24 @@ def _unpack_tile(K, token, valid, d, page_stride, PAGE: gl.constexpr, FORMAT: gl
 
 
 @gluon.jit
-def _accumulate_cache(q_low, q_high, tile, K, I, L, b, acc, m, z, d, scale, pages, page_stride,
-                      PAGE: gl.constexpr, FORMAT: gl.constexpr, CAP: gl.constexpr,
+def _unpack_rope(K, token, valid, td, page_stride, PAGE: gl.constexpr, FORMAT: gl.constexpr):
+    t = gl.maximum(token, 0)
+    page = K + (t // PAGE).to(gl.int64) * page_stride
+    slot = (t % PAGE).to(gl.int64)
+    if FORMAT == 656:
+        rope = (page + slot * 656 + 528).to(gl.pointer_type(gl.bfloat16))
+        return gl.load(rope[:, None] + td[None, :], valid[:, None], 0)
+    else:
+        gl.static_assert(FORMAT == 672)
+        rope = (page + slot * 672 + 544).to(gl.pointer_type(gl.float16))
+        return gl.load(rope[:, None] + td[None, :], valid[:, None], 0)
+
+
+@gluon.jit
+def _accumulate_cache(q_low, q_high, q_rope, tile, rot, K, I, L, b, acc, m, z, d, td, scale, pages, page_stride,
+                      PAGE: gl.constexpr, FORMAT: gl.constexpr, CAP: gl.constexpr, DIM: gl.constexpr,
                       BH: gl.constexpr, BN: gl.constexpr, LD: gl.constexpr, MMA: gl.constexpr,
-                      A: gl.constexpr, B: gl.constexpr):
+                      A: gl.constexpr, B: gl.constexpr, OUT_DTYPE: gl.constexpr):
     n = gl.arange(0, BN, layout=gl.constexpr(SliceLayout(1, LD)))
     length = CAP if L is None else gl.minimum(CAP, gl.maximum(0, gl.load(L + b)))
     for block in range(gl.cdiv(length, BN)):
@@ -65,13 +91,16 @@ def _accumulate_cache(q_low, q_high, tile, K, I, L, b, acc, m, z, d, scale, page
         scores = gl.full((BH, BN), 0., gl.float32, layout=MMA)
         scores = mma_v2(q_low.load(layout=A), tile.slice(0, 256, 1).permute((1, 0)).load(layout=B), scores)
         scores = mma_v2(q_high, tile.slice(256, 256, 1).permute((1, 0)).load(layout=B), scores)
+        if DIM == 576:
+            rot.store(_unpack_rope(K, token, valid, td, page_stride, PAGE, FORMAT))
+            scores = mma_v2(q_rope, rot.permute((1, 0)).load(layout=B), scores)
         keep = gl.convert_layout(valid, gl.constexpr(SliceLayout(0, MMA)))
         scores = gl.where(keep[None, :], scores * (scale * 1.4426950408889634), -float("inf"))
         new_m = gl.maximum(m, gl.max(scores, 1))
         safe_m = gl.where(new_m == -float("inf"), 0., new_m)
         alpha = gl.exp2(m - safe_m)
         p = gl.exp2(scores - safe_m[:, None])
-        p_mma = gl.convert_layout(p.to(gl.bfloat16), A)
+        p_mma = gl.convert_layout(p.to(OUT_DTYPE), A)
         acc = mma_v2(p_mma, tile.load(layout=B), acc * alpha[:, None])
         z = z * alpha + gl.sum(p, 1)
         m = new_m
@@ -81,9 +110,10 @@ def _accumulate_cache(q_low, q_high, tile, K, I, L, b, acc, m, z, d, scale, page
 @gluon.jit
 def _quantized_mla_kernel(Q, K0, I0, L0, K1, I1, L1, Sink, Out, Lse,
                           QS0, QS1, QS2, KS0, KS1, IS00, IS01, IS10, IS11, NP0, NP1, scale,
-                          ROWS, SQ: gl.constexpr, H: gl.constexpr, P0: gl.constexpr, P1: gl.constexpr,
-                          F0: gl.constexpr, F1: gl.constexpr, N0: gl.constexpr, N1: gl.constexpr,
-                          BH: gl.constexpr, BN: gl.constexpr, ROW_GROUP: gl.constexpr):
+                          ROWS, SQ: gl.constexpr, H: gl.constexpr, DIM: gl.constexpr,
+                          P0: gl.constexpr, P1: gl.constexpr, F0: gl.constexpr, F1: gl.constexpr,
+                          N0: gl.constexpr, N1: gl.constexpr, BH: gl.constexpr, BN: gl.constexpr,
+                          ROW_GROUP: gl.constexpr):
     W: gl.constexpr = gl.num_warps()
     WM: gl.constexpr = BH // 16
     LD: gl.constexpr = BlockedLayout([1, 8], [4, 8], [W, 1], [1, 0])
@@ -91,6 +121,7 @@ def _quantized_mla_kernel(Q, K0, I0, L0, K1, I1, L1, Sink, Out, Lse,
     MMA: gl.constexpr = NVMMADistributedLayout([2, 0], [WM, W // WM], [16, 8])
     A: gl.constexpr = DotOperandLayout(0, MMA, 2)
     B: gl.constexpr = DotOperandLayout(1, MMA, 2)
+    DTYPE: gl.constexpr = gl.float16 if F0 == 672 else gl.bfloat16
     row = gl.program_id(0).to(gl.int64)
     if ROW_GROUP:
         row += gl.program_id(2).to(gl.int64) * ROW_GROUP
@@ -102,18 +133,28 @@ def _quantized_mla_kernel(Q, K0, I0, L0, K1, I1, L1, Sink, Out, Lse,
     half = gl.arange(0, 256, layout=gl.constexpr(SliceLayout(0, LD)))
     q = Q + b * QS0 + s * QS1 + h[:, None].to(gl.int64) * QS2 + half[None, :]
     q_high = gl.convert_layout(gl.load(q + 256, h[:, None] < H, 0), A)
-    # Keep half of Q in shared memory to make room for 64 heads of FP32 accumulators.
-    q_low = gl.allocate_shared_memory(gl.bfloat16, [BH, 256], layout=SM)
+    # Keep half of Q in shared memory to make room for up to 64 heads of FP32 accumulators.
+    q_low = gl.allocate_shared_memory(DTYPE, [BH, 256], layout=SM)
     q_low.store(gl.load(q, h[:, None] < H, 0))
-    tile = gl.allocate_shared_memory(gl.bfloat16, [BN, 512], layout=SM)
+    if DIM == 576:
+        td = gl.arange(0, 64, layout=gl.constexpr(SliceLayout(0, LD)))
+        q_rope_ptr = Q + b * QS0 + s * QS1 + h[:, None].to(gl.int64) * QS2 + 512 + td[None, :]
+        q_rope = gl.convert_layout(gl.load(q_rope_ptr, h[:, None] < H, 0), A)
+        rot = gl.allocate_shared_memory(DTYPE, [BN, 64], layout=SM)
+    else:
+        td = None
+        q_rope = None
+        rot = None
+    tile = gl.allocate_shared_memory(DTYPE, [BN, 512], layout=SM)
     acc = gl.full((BH, 512), 0., gl.float32, layout=MMA)
     m = gl.full((BH,), -float("inf"), gl.float32, layout=gl.constexpr(SliceLayout(1, MMA)))
     z = gl.full((BH,), 0., gl.float32, layout=gl.constexpr(SliceLayout(1, MMA)))
     d = gl.arange(0, 512, layout=gl.constexpr(SliceLayout(0, LD)))
-    acc, m, z = _accumulate_cache(q_low, q_high, tile, K0, I0 + b * IS00 + s * IS01, L0, b, acc, m, z,
-                                   d, scale, NP0, KS0, P0, F0, N0, BH, BN, LD, MMA, A, B)
-    acc, m, z = _accumulate_cache(q_low, q_high, tile, K1, I1 + b * IS10 + s * IS11, L1, b, acc, m, z,
-                                   d, scale, NP1, KS1, P1, F1, N1, BH, BN, LD, MMA, A, B)
+    acc, m, z = _accumulate_cache(q_low, q_high, q_rope, tile, rot, K0, I0 + b * IS00 + s * IS01, L0, b,
+                                   acc, m, z, d, td, scale, NP0, KS0, P0, F0, N0, DIM, BH, BN, LD, MMA, A, B, DTYPE)
+    if K1 is not None:
+        acc, m, z = _accumulate_cache(q_low, q_high, q_rope, tile, rot, K1, I1 + b * IS10 + s * IS11, L1, b,
+                                       acc, m, z, d, td, scale, NP1, KS1, P1, F1, N1, DIM, BH, BN, LD, MMA, A, B, DTYPE)
     lse = gl.where(z > 0., (m + gl.log2(z)) * 0.6931471805599453, float("inf"))
     gain = 1. / gl.where(z > 0., z, 1.)
     ho = ht * BH + gl.arange(0, BH, layout=gl.constexpr(SliceLayout(1, MMA)))
@@ -128,19 +169,33 @@ def _quantized_mla_kernel(Q, K0, I0, L0, K1, I1, L1, Sink, Out, Lse,
 
 def try_quantized(q, primary, extra, scale, sink):
     k0, i0, l0, f0 = primary
-    k1, i1, l1, f1 = extra
-    b, sq, h, _ = q.shape
+    b, sq, h, dim = q.shape
     rows = b * sq
-    if h < 64 or triton.cdiv(h, 64) > 65535 or min(i0.size(-1), i1.size(-1)) < 32:
+    if f0 not in (528, 656, 672):
         return None
-    bh, bn = 64, 32
+    if extra is not None:
+        k1, i1, l1, f1 = extra
+        if f1 not in (528, 288, 656, 672) or min(i0.size(-1), i1.size(-1)) < 32:
+            return None
+        ks1, is10, is11, np1, p1, n1 = k1.stride(0), i1.stride(0), i1.stride(1), k1.size(0), k1.size(1), i1.size(-1)
+    else:
+        if i0.size(-1) < 32:
+            return None
+        k1 = i1 = l1 = None
+        ks1 = is10 = is11 = np1 = f1 = n1 = 0
+        p1 = 1
+    bh = 64 if h >= 64 else 32 if h >= 32 else 0
+    if bh == 0 or triton.cdiv(h, bh) > 65535:
+        return None
+    bn = 32
     out = torch.empty((b, sq, h, 512), dtype=q.dtype, device=q.device)
     lse = torch.empty((b, sq, h), dtype=torch.float32, device=q.device)
     group = 32 if h > bh and triton.cdiv(rows, 32) <= 65535 else 0
     grid = (group, triton.cdiv(h, bh), triton.cdiv(rows, group)) if group else (rows, triton.cdiv(h, bh))
-    _quantized_mla_kernel[grid](
-        q, k0, i0, l0, k1, i1, l1, sink, out, lse, *q.stride()[:3],
-        k0.stride(0), k1.stride(0), *i0.stride()[:2], *i1.stride()[:2], k0.size(0), k1.size(0), scale,
-        rows, sq, h, k0.size(1), k1.size(1), f0, f1, i0.size(-1), i1.size(-1), bh, bn, group, num_warps=8,
-    )
+    with torch.cuda.device(q.device):
+        _quantized_mla_kernel[grid](
+            q, k0, i0, l0, k1, i1, l1, sink, out, lse, *q.stride()[:3],
+            k0.stride(0), ks1, *i0.stride()[:2], is10, is11, k0.size(0), np1, scale,
+            rows, sq, h, dim, k0.size(1), p1, f0, f1, i0.size(-1), n1, bh, bn, group, num_warps=8,
+        )
     return out, lse.transpose(1, 2), None, None

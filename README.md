@@ -12,7 +12,7 @@ FlashMLA-Ada brings paged and token-sparse Multi-head Latent Attention (MLA) to 
 |---|---|---|
 | Dense paged MLA decode | BF16 or FP16, Q/K dimension 512 or 576, V dimension 512. Variable request lengths, grouped query heads and causal multi-token decoding. | `flash_mla_with_kvcache` |
 | Sparse MLA prefill, forward | BF16, Q/K dimension 512 or 576, V dimension 512. Per-query token indices, optional top-k lengths and attention sinks. | `flash_mla_sparse_fwd` |
-| Sparse MLA decode | BF16 queries, packed V3.2, V4 or V4.1 FP8 KV. V4.1 also accepts an FP4 extra cache. The two caches can have independent pages, indices and lengths. | `flash_mla_with_kvcache` |
+| Sparse MLA decode | BF16 queries with packed V3.2, V4 or V4.1 FP8 KV (V4.1 also accepts an FP4 extra cache with independent pages, indices and lengths), or FP16 queries with Q8_0 (672B) KV. | `flash_mla_with_kvcache` |
 | Dense MHA prefill, forward and backward | BF16 or FP16, Q/K dimension 128 or 192, V dimension 128. Packed sequences, grouped heads, full or causal attention. | `flash_attn_varlen_func` |
 
 The Triton kernels specialize on input shapes at first use. The decode path supports CUDA Graph replay. For eligible BF16 dense MHA with 192-wide Q/K and 128-wide V, an optional CUDA extension supplies both forward and backward kernels. Other supported dense MHA configurations use PyTorch's CUDA FlashAttention backend. The fused norm/RoPE/attention/cast entry point inherited from upstream requires SM100/103.
@@ -26,6 +26,8 @@ Each card ran independently. The test system used two modified 32 GB RTX 4080 SU
 | BF16 dense paged MLA decode, B1, 128 heads, 131,072-token context | 117.87 | 117.42 |
 | BF16 sparse MLA prefill, 256 queries, 256 heads, top-k 8,192 | 119.57 | 116.32 |
 | Sparse decode, B512, four queries per request, 128 heads, FP8 + FP4 KV | 87.91 | 85.49 |
+| Single-cache sparse decode, B64, 128 heads, top-k 2,048, V4.1 FP8 KV | 86.33 | 83.78 |
+| Single-cache sparse decode, B64, 64 heads, top-k 2,048, Q8_0 (672B) KV | 63.91 | 61.96 |
 | Dense MHA forward, B2, 8,192 tokens, 32 query heads, four KV heads, Q/K 192, V 128 | 178.36 | 172.60 |
 
 ## Install
@@ -71,9 +73,12 @@ The cache ABI follows DeepSeek FlashMLA commit `ba89a34`. In V4 and V4.1 pages, 
 | KV format | Q/K dimension | Bytes per token |
 |---|---:|---:|
 | V3.2 FP8 | 576 | 656 |
+| Q8_0 + FP16 RoPE | 576 | 672 |
 | V4 FP8 | 512 | 584 |
 | V4.1 FP8 | 512 | 528 |
 | V4.1 FP4 | 512 | 288 |
+
+For C/C++ serving engines using the 672-byte Q8_0 + FP16 RoPE KV layout (512 signed `int8` latent values, 16 `float16` group-32 scales, 64 `float16` RoPE values), an AOT SM89 plugin builder importing directly from `flash_mla.sm89` is provided in [`csrc/sm89_hy4_q8/`](csrc/sm89_hy4_q8/).
 
 ## Test
 

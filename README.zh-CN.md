@@ -8,10 +8,10 @@ FlashMLA-Ada 是面向 NVIDIA Ada（计算能力 8.9）的 FlashMLA 社区移植
 |---|---|---|
 | 稠密分页 MLA 解码 | BF16 或 FP16，Q/K 维度 512 或 576，V 维度 512，支持变长批次、多查询因果掩码和 CUDA Graph | `flash_mla_with_kvcache` |
 | 稀疏 MLA 预填充 | BF16，每个查询可使用独立的 token 索引、有效 top-k 长度和可选 attention sink | `flash_mla_sparse_fwd` |
-| 稀疏 MLA 解码 | BF16 查询，V3.2、V4 或 V4.1 的 FP8 KV，V4.1 可再接一份独立索引的 FP4 缓存 | `flash_mla_with_kvcache` |
+| 稀疏 MLA 解码 | BF16 查询配合 V3.2、V4 或 V4.1 FP8 KV（V4.1 可再接独立索引的 FP4 缓存），或 FP16 查询配合 Q8_0（672B）KV | `flash_mla_with_kvcache` |
 | 稠密 MHA 预填充 | 前向与反向，Q/K 维度 128 或 192，V 维度 128，支持定长、变长和因果注意力 | `flash_attn_varlen_func` |
 
-两张改装的 32 GB RTX 4080 SUPER 已解锁 Tensor Core 吞吐，功耗上限均为 320 W，各自独立计时。BF16 稀疏预填充在 256 个查询、256 个查询头、top-k 8192 时达到 **119.57 / 116.32 TFLOP/s**。V4.1 FP8＋FP4 解码在 batch 512、每个请求 4 个查询、128 个查询头时达到 **87.91 / 85.49 TFLOP/s**。两个数字分别对应两张卡。[完整配置、实测时延与精度范围](docs/ada-benchmarks.md)
+两张改装的 32 GB RTX 4080 SUPER 已解锁 Tensor Core 吞吐，功耗上限均为 320 W，各自独立计时。BF16 稀疏预填充在 256 个查询、256 个查询头、top-k 8192 时达到 **119.57 / 116.32 TFLOP/s**；单缓存 Gluon 量化解码在 B64、128 头、top-k 2048 下 V4.1 FP8 达到 **86.33 / 83.78 TFLOP/s**、Q8_0（672B，64 头）达到 **63.91 / 61.96 TFLOP/s**；V4.1 FP8＋FP4 双缓存解码在 batch 512、每请求 4 查询、128 头时达到 **87.91 / 85.49 TFLOP/s**。两个数字分别对应两张卡。[完整配置、实测时延与精度范围](docs/ada-benchmarks.md)
 
 ## 安装
 
@@ -51,7 +51,7 @@ assert max_logits.shape == lse.shape == (16, 64)
 
 ## 缓存格式与测试
 
-缓存布局沿用上游提交 `ba89a34`。V3.2 FP8 每 token 656 字节，V4 FP8 为 584 字节，V4.1 FP8 和 FP4 分别为 528 和 288 字节。V4、V4.1 每页先存放整页的 token 数据，再存放缩放因子。接入推理框架时，写入缓存的一端也必须遵循这个排列。V4.1 的 FP4 附加缓存与 FP8 主缓存配套使用。[格式定义与参考量化器](tests/quant.py)
+缓存布局沿用上游提交 `ba89a34`。V3.2 FP8 每 token 656 字节，Q8_0 + FP16 RoPE 为 672 字节（512 个 `int8` + 16 个 FP16 group-32 scale + 64 个 FP16 RoPE，面向 C/C++ 推理引擎的 AOT 插件构建脚本见 [`csrc/sm89_hy4_q8/`](csrc/sm89_hy4_q8/)），V4 FP8 为 584 字节，V4.1 FP8 和 FP4 分别为 528 和 288 字节。V4、V4.1 每页先存放整页的 token 数据，再存放缩放因子。接入推理框架时，写入缓存的一端也必须遵循这个排列。V4.1 的 FP4 附加缓存与 FP8 主缓存配套使用。[格式定义与参考量化器](tests/quant.py)
 
 在仓库根目录运行。第一条是快速正确性测试，后三条覆盖更大形状，对显存的需求也更高。
 

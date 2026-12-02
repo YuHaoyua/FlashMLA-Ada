@@ -64,7 +64,8 @@ def prepare_mla(mode, rows, heads, length, *, dtype=torch.bfloat16, dim=576, cac
                 verify_fp32=False, compare_unpacked=False, compare_flashinfer=False, first_call_ms=None):
     layouts = {"v32-fp8": KVCacheLayout.V32_FP8Sparse, "v4-fp8": KVCacheLayout.V4_FP8Sparse,
                "v41-fp8": KVCacheLayout.V41_FP8Sparse, "v41+fp4": KVCacheLayout.V41_FP8Sparse}
-    dim = layouts[mode].get_meta()[0] if mode in layouts else dim
+    dim = 576 if mode == "q8-672" else (layouts[mode].get_meta()[0] if mode in layouts else dim)
+    dtype = torch.float16 if mode == "q8-672" else dtype
     q = torch.randn(rows, heads, dim, dtype=dtype, device="cuda") * 0.25
     scale = dim ** -0.5
     page = 64
@@ -84,7 +85,23 @@ def prepare_mla(mode, rows, heads, length, *, dtype=torch.bfloat16, dim=576, cac
             return kv.index_select(0, indices[i]).view(length, dim)
     else:
         indices = torch.randint(pages * page, (rows, 1, length), dtype=torch.int32, device=q.device)
-        if mode in layouts:
+        if mode == "q8-672":
+            n = pages * page
+            kv_f = kv.view(n, dim).float()
+            nope = kv_f[:, :512].view(n, 16, 32)
+            scales = (nope.abs().amax(-1).clamp_min(1e-6) / 127.0).to(torch.float16)
+            codes = torch.round(nope / scales.float().unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+            rope = kv_f[:, 512:].to(torch.float16)
+            raw = torch.empty((n, 672), dtype=torch.uint8, device=q.device)
+            raw[:, :512] = codes.view(n, 512).view(torch.uint8)
+            raw[:, 512:544] = scales.view(torch.uint8)
+            raw[:, 544:672] = rope.view(torch.uint8)
+            packed = raw.view(pages, page, 1, 672)
+            kv = torch.cat([(codes.float() * scales.float().unsqueeze(-1)).view(n, 512), rope.float()], dim=-1).to(torch.float16).view(pages, page, 1, dim)
+            def mla():
+                return flash_mla.flash_mla_with_kvcache(q[:, None], packed, None, None, 512, *meta,
+                                                        indices=indices, is_fp8_kvcache=True)
+        elif mode in layouts:
             layout = layouts[mode]
             packed = quantize_k_cache(kv, layout)
             primary = indices
@@ -202,9 +219,11 @@ def measure(mode, rows, heads, length, rounds, repeats, eager):
 CORE_CASES = [
     ("dense", 1, 64, 128), ("dense", 1, 128, 2048), ("dense", 1, 128, 8192),
     ("dense", 8, 128, 2048), ("dense", 8, 64, 8192), ("v41-fp8", 1, 64, 128),
-    ("v41-fp8", 1, 64, 512), ("v41-fp8", 4, 128, 2048), ("v32-fp8", 4, 128, 2048),
+    ("v41-fp8", 1, 64, 512), ("v41-fp8", 4, 128, 2048), ("v41-fp8", 64, 128, 2048),
+    ("v32-fp8", 1, 128, 2048), ("v32-fp8", 4, 128, 2048), ("v32-fp8", 64, 128, 2048),
     ("v4-fp8", 4, 64, 512), ("v41+fp4", 4, 64, 1024),
-    ("prefill", 16, 64, 128), ("prefill", 64, 128, 512),
+    ("q8-672", 4, 32, 2048), ("q8-672", 64, 64, 2048),
+    ("prefill", 16, 64, 128), ("prefill", 64, 128, 512), ("prefill", 64, 64, 2048),
 ]
 
 

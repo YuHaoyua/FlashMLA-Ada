@@ -239,7 +239,7 @@ def try_prefill(q, kv, indices, scale, sink, lengths):
     group = heads // kv.size(1)
     # The gather and both matrix products share 32-token tiles. Short windows
     # and low parallelism benefit from the general split-K kernel.
-    if (rows < 128 or group < 32 or indices.size(-1) < 512
+    if (rows * kv.size(1) * triton.cdiv(group, 32) < 80 or group < 32 or indices.size(-1) < 512
             or kv.data_ptr() % 16 or any(s % 8 for s in kv.stride()[:2])):
         return None
     if (kv.size(1) - 1) * indices.stride(1) >= 2**31:
