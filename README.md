@@ -34,6 +34,18 @@ Each card ran independently. The test system used two modified 32 GB RTX 4080 SU
 
 <sub>\*Card 0 reflects the 8× Gluon scale-load deduplication (`473.7 µs` V3.2 FP8, `261.1 µs` Q8_0); Card 1 values are from the preceding pre-dedup dual-card pass.</sub>
 
+### End-to-end serving benchmark (`Hy4-Flash-Maya-L`, 1M context)
+
+Measured live on **Project Maya (`maya-hy4` v1.1.78)** running `Hy4-Flash-Maya-L` (`--tp 2 --kv q8 --mtp --max-context 1048576 --kv-streaming on --kv-resident 65536 --chunk 4096`) with cold cache (`cache_n = 0`), replacing only the attention backend with the SM89 Q8_0 AOT plugin in [`csrc/sm89_hy4_q8/`](csrc/sm89_hy4_q8/):
+
+- **Hardware**: 2× modified 32 GB NVIDIA GeForce RTX 4080 SUPER (SM89, 32,760 MiB VRAM each, 320 W limit, PCIe Gen4 ×16, unlocked Tensor Core throughput, TP2) · AMD EPYC 7R13 48-Core Processor (48 cores / 96 threads) · 128 GB RAM (125 GiB visible)
+
+| Workload | Native Maya Attention | FlashMLA Triton (`_mla_kernel`) | **FlashMLA Gluon + 8× Scale Dedup** | Speedup vs Native | Dual-GPU Median Util | Needle Retrieval |
+|---|---:|---:|---:|---:|---:|---|
+| 64K Prefill (`65,604` tok) | 2,171 tok/s | 2,837 tok/s | **2,967.1 tok/s** (`22.11 s`) | **+36.7%** | 100% / 100% | Pass |
+| 131K Prefill (`131,146` tok) | 1,867 tok/s | 2,711 tok/s | **2,848.5 tok/s** (`46.04 s`) | **+52.6%** | 99% / 100% | Pass |
+| 64K / 131K Decode (`64` tok) | — | ~71 tok/s | **72.3 / 73.9 tok/s** | Steady at 131K | — | Pass |
+
 ## Install
 
 Start with a Linux environment containing CUDA-enabled PyTorch and its matching Triton. Tested pairs include PyTorch 2.11.0+cu130 with Triton 3.6.0 and PyTorch 2.7.1+cu128 with Triton 3.3.1. To build the specialized MHA extension, install a CUDA toolkit version 12 or later whose major version matches `torch.version.cuda`. The source checkout pins the CUTLASS headers.

@@ -40,6 +40,20 @@ Measured with `python tests/bench_sm89.py --rounds 15 --repeats 12` (warm CUDA G
 
 `\*` Card 0 reflects the 8× Gluon scale-load deduplication (`_repeat8` in `flash_mla/sm89_quantized.py`, cutting inner-loop scalar `ld.global` scale loads by 8×); Card 1 values for those two rows are from the preceding pre-dedup dual-card pass. In `csrc/sm89_hy4_q8/`, wiring this Gluon kernel into the `splits=1` path accelerated `T=64, H=32, K=2052` from **205.7 µs** to **136.9 µs** (1.50×) and `T=64, H=16, K=2052` from **151.9 µs** to **117.9 µs** (1.29×).
 
+### End-to-end serving benchmark (`Hy4-Flash-Maya-L`, 1M context)
+
+Measured live over the local HTTP serving endpoint of **Project Maya (`maya-hy4` v1.1.78)** on `Hy4-Flash-Maya-L` (`--tp 2 --kv q8 --mtp --max-context 1048576 --kv-streaming on --kv-resident 65536 --chunk 4096`) with cold KV cache (`cache_n = 0`), changing only the attention backend via [`csrc/sm89_hy4_q8/`](../csrc/sm89_hy4_q8/):
+
+- **Host hardware**: AMD EPYC 7R13 48-Core Processor (1 socket, 48 cores / 96 threads), 128 GB RAM (125 GiB visible), 2× modified 32 GB NVIDIA GeForce RTX 4080 SUPER (SM89, 32,760 MiB VRAM each, 320 W power limit, PCIe Gen4 ×16, unlocked Tensor Core throughput, TP2).
+
+| Workload | Native Maya Attention | FlashMLA Triton (`_mla_kernel`) | **FlashMLA Gluon + 8× Scale Dedup** | Speedup vs Triton / Native | Dual-GPU Median Util | Needle Retrieval |
+|---|---:|---:|---:|---:|---:|---|
+| 64K Prefill (`65,604` tok) | 2,171 tok/s | 2,837 tok/s | **2,967.1 tok/s** (`22.11 s`) | **+4.6% / +36.7%** | 100% / 100% | Pass |
+| 131K Prefill (`131,146` tok) | 1,867 tok/s | 2,711 tok/s | **2,848.5 tok/s** (`46.04 s`) | **+5.1% / +52.6%** | 99% / 100% | Pass |
+| 64K / 131K Decode (`64` tok) | — | ~71 tok/s | **72.3 / 73.9 tok/s** | Steady at 131K | — | Pass |
+
+In-engine per-layer decode attention latency dropped from **35.1 µs** (native Maya kernel) to **13.6 µs** (**2.58×**), while the C-ABI AOT plugin prefill microbenchmarks (`T=64, K=2052`) reached **136.9 µs** (`H=32`, 1.50× vs `_mla_kernel`) and **117.9 µs** (`H=16`, 1.29×).
+
 ### Native SM89 FP8 (`m16n8k32.e4m3`) vs BF16-dequantization on V3.2 FP8 (656B)
 
 On these SM89 cards, dense `4096^3` FP8-to-FP32 GEMM reaches **339.1 TFLOP/s** in cuBLAS (1.86× BF16's 182.2 TFLOP/s) and **206.4 TFLOP/s** in Triton (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`). We evaluated replacing V3.2 FP8's BF16 dequantization with native FP8 Tensor Core MMA on Card 0 (CUDA Graph medians, `K = 2,048`):

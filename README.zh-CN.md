@@ -13,6 +13,18 @@ FlashMLA-Ada 是面向 NVIDIA Ada（计算能力 8.9）的 FlashMLA 社区移植
 
 两张改装的 32 GB RTX 4080 SUPER 已解锁 Tensor Core 吞吐，功耗上限均为 320 W，各自独立计时。BF16 稠密分页 131,072 长上下文解码达到 **119.65 / 119.04 TFLOP/s**；BF16 稀疏预填充在 256 查询、256 头、top-k 8192 时达到 **119.57 / 116.32 TFLOP/s**，中等批次（64 查询、64 头、top-k 2048）达到 **92.89 / 89.79 TFLOP/s**；单缓存 Gluon 量化解码在 B64、top-k 2048 下 V4.1 FP8（128 头）达到 **86.33 / 83.78 TFLOP/s**、V3.2 FP8（128 头，含 8× scale 加载去重）卡 0 达到 **77.07 TFLOP/s**、Q8_0（672B，64 头）卡 0 达到 **69.91 TFLOP/s**；V4.1 FP8＋FP8 / FP8＋FP4 双缓存解码在 batch 512、每请求 4 查询、128 头时分别达到 **93.71 / 91.89** 与 **88.20 / 85.89 TFLOP/s**。两个数字分别对应两张卡。[完整配置、实测时延与精度范围](docs/ada-benchmarks.md)
 
+## 端到端推理实测（`Hy4-Flash-Maya-L`，1M 上下文）
+
+在 **Project Maya（`maya-hy4` v1.1.78）** 线上服务中运行 `Hy4-Flash-Maya-L`（`--tp 2 --kv q8 --mtp --max-context 1048576 --kv-streaming on --kv-resident 65536 --chunk 4096`，冷缓存 `cache_n = 0`），仅将注意力后端替换为 [`csrc/sm89_hy4_q8/`](csrc/sm89_hy4_q8/) SM89 AOT 插件：
+
+- **测试硬件**：2× 改装 32 GB NVIDIA GeForce RTX 4080 SUPER（SM89，每卡 32,760 MiB 显存，320 W 功耗上限，PCIe Gen4 ×16，已解锁 Tensor Core 吞吐，TP2）· AMD EPYC 7R13 48-Core Processor（48 核 / 96 线程）· 128 GB 系统内存（125 GiB 可用）
+
+| 场景 | Maya 原生 Attention | FlashMLA Triton (`_mla_kernel`) | **FlashMLA Gluon + 8× scale 去重** | 相对原生提速 | 双卡 GPU 利用率中位数 | 大海捞针 |
+|---|---:|---:|---:|---:|---:|---|
+| 64K Prefill（`65,604` tok） | 2,171 tok/s | 2,837 tok/s | **2,967.1 tok/s**（`22.11 s`） | **+36.7%** | 100% / 100% | 通过 |
+| 131K Prefill（`131,146` tok） | 1,867 tok/s | 2,711 tok/s | **2,848.5 tok/s**（`46.04 s`） | **+52.6%** | 99% / 100% | 通过 |
+| 64K / 131K Decode（`64` tok） | — | ~71 tok/s | **72.3 / 73.9 tok/s** | 长上下文无衰减 | — | 通过 |
+
 ## 安装
 
 在 Linux 环境中预装 CUDA 版 PyTorch 和配套 Triton。已验证的组合包括 PyTorch 2.11.0+cu130 与 Triton 3.6.0，以及 PyTorch 2.7.1+cu128 与 Triton 3.3.1。
