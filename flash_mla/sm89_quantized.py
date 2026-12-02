@@ -23,10 +23,12 @@ def _unpack_tile(K, token, valid, d, page_stride, PAGE: gl.constexpr, FORMAT: gl
     t = gl.maximum(token, 0)
     page = K + (t // PAGE).to(gl.int64) * page_stride
     slot = (t % PAGE).to(gl.int64)
-    W: gl.constexpr = gl.num_warps()
-    SLD: gl.constexpr = BlockedLayout([1, 1], [4, 8], [W, 1], [1, 0])
-    SLD_ROW: gl.constexpr = SliceLayout(1, SLD)
-    if FORMAT == 528:
+    if FORMAT == 0:
+        return gl.load((page + slot * 512)[:, None] + d[None, :], valid[:, None], 0)
+    elif FORMAT == 528:
+        W: gl.constexpr = gl.num_warps()
+        SLD: gl.constexpr = BlockedLayout([1, 1], [4, 8], [W, 1], [1, 0])
+        SLD_ROW: gl.constexpr = SliceLayout(1, SLD)
         data = gl.load((page + slot * 512)[:, None] + d[None, :], valid[:, None], 0)
         g = gl.arange(0, 64, layout=gl.constexpr(SliceLayout(0, SLD)))
         ep = gl.convert_layout(page + PAGE * 512 + slot * 16, SLD_ROW)
@@ -37,6 +39,9 @@ def _unpack_tile(K, token, valid, d, page_stride, PAGE: gl.constexpr, FORMAT: gl
         scale = _repeat8(sc64, LAYOUT, BN)
         return (data.to(gl.float8e4nv, bitcast=True).to(gl.float16).to(gl.float32) * scale).to(gl.bfloat16)
     elif FORMAT == 656:
+        W: gl.constexpr = gl.num_warps()
+        SLD: gl.constexpr = BlockedLayout([1, 1], [4, 8], [W, 1], [1, 0])
+        SLD_ROW: gl.constexpr = SliceLayout(1, SLD)
         row = page + slot * 656
         data = gl.load(row[:, None] + d[None, :], valid[:, None], 0)
         g = gl.arange(0, 64, layout=gl.constexpr(SliceLayout(0, SLD)))
@@ -46,6 +51,9 @@ def _unpack_tile(K, token, valid, d, page_stride, PAGE: gl.constexpr, FORMAT: gl
         scale = _repeat8(sc64, LAYOUT, BN)
         return (data.to(gl.float8e4nv, bitcast=True).to(gl.float16).to(gl.float32) * scale).to(gl.bfloat16)
     elif FORMAT == 672:
+        W: gl.constexpr = gl.num_warps()
+        SLD: gl.constexpr = BlockedLayout([1, 1], [4, 8], [W, 1], [1, 0])
+        SLD_ROW: gl.constexpr = SliceLayout(1, SLD)
         row = page + slot * 672
         data = gl.load(row[:, None] + d[None, :], valid[:, None], 0).to(gl.int8, bitcast=True)
         g = gl.arange(0, 64, layout=gl.constexpr(SliceLayout(0, SLD)))

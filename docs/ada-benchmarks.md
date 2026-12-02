@@ -54,6 +54,11 @@ Measured live over the local HTTP serving endpoint of **Project Maya (`maya-hy4`
 
 In-engine per-layer decode attention latency dropped from **35.1 µs** (native Maya kernel) to **13.6 µs** (**2.58×**), while the C-ABI AOT plugin prefill microbenchmarks (`T=64, K=2052`) reached **136.9 µs** (`H=32`, 1.50× vs `_mla_kernel`) and **117.9 µs** (`H=16`, 1.29×).
 
+On the same host running **`DeepSeek-V4.1-Flash-1017` EXL3 2.25 bpw** (`--tp 2 --max-context 1048576 --mmap-experts on --dspark on --prefill-chunk 16384`, ~96.9 GB experts in system RAM, cold cache `cache_n = 0`), wiring `FORMAT=0` (direct BF16 sliding window + 288B FP4 compressed cache) into `_quantized_mla_kernel` (`BH=32, BN=64`) eliminated full-cache BF16 unpacking and the 16K pool limit while pairing with `exp2` `_dual_split_kernel` decode:
+
+- **Operator microbenchmarks (Card 0)**: `T=1, 128+512` decode **10.96 µs** (2.66× vs native `29.18 µs`), `T=4, 128+512` decode **14.06 µs** (4.77× vs native `67.10 µs`); `T=64..2048` prefill **43.8–1,511.4 µs** (**1.35×–1.59×** vs native, including 131K `pool=33,024` at **758.6 µs** vs `1,023.7 µs`).
+- **End-to-end cold-cache serving (vs prior decode-only `142105e`)**: 8K prefill **1,001.4 tok/s** (decode **47.7 tok/s**, +5.5%), 64K prefill **2,467.3 tok/s** (decode **59.0 tok/s**, +4.2%), 131K prefill **2,679.1 tok/s** (`48.94 s` vs `50.63 s`, **+3.5%**, decode **59.1 tok/s**, **+5.7%**), 100% needle retrieval across 8K–131K.
+
 ### Native SM89 FP8 (`m16n8k32.e4m3`) vs BF16-dequantization on V3.2 FP8 (656B)
 
 On these SM89 cards, dense `4096^3` FP8-to-FP32 GEMM reaches **339.1 TFLOP/s** in cuBLAS (1.86× BF16's 182.2 TFLOP/s) and **206.4 TFLOP/s** in Triton (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`). We evaluated replacing V3.2 FP8's BF16 dequantization with native FP8 Tensor Core MMA on Card 0 (CUDA Graph medians, `K = 2,048`):

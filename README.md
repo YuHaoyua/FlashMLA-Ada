@@ -46,6 +46,8 @@ Measured live on **Project Maya (`maya-hy4` v1.1.78)** running `Hy4-Flash-Maya-L
 | 131K Prefill (`131,146` tok) | 1,867 tok/s | 2,711 tok/s | **2,848.5 tok/s** (`46.04 s`) | **+52.6%** | 99% / 100% | Pass |
 | 64K / 131K Decode (`64` tok) | — | ~71 tok/s | **72.3 / 73.9 tok/s** | Steady at 131K | — | Pass |
 
+On the same host running **`DeepSeek-V4.1-Flash-1017` EXL3 2.25 bpw** (TP2, 1M context, ~96.9 GB experts in system RAM, cold cache `cache_n = 0`), adding `FORMAT=0` (direct BF16 sliding window + 288B FP4 compressed cache) to `_quantized_mla_kernel` enabled zero-unpack Gluon sparse prefill up to 1M context alongside `exp2` dual-cache decode: **64K prefill 2,467.3 tok/s** (decode **59.0 tok/s**), **131K prefill 2,679.1 tok/s** (+3.5% vs prior decode-only FlashMLA `2,589.7 tok/s`, decode **59.1 tok/s**, +5.7%), with 100% needle retrieval across 8K–131K (operator-level `T=4, 128+512` decode **14.06 µs** [4.77× vs native], `T=64..2048` prefill **1.35×–1.59×**).
+
 ## Install
 
 Start with a Linux environment containing CUDA-enabled PyTorch and its matching Triton. Tested pairs include PyTorch 2.11.0+cu130 with Triton 3.6.0 and PyTorch 2.7.1+cu128 with Triton 3.3.1. To build the specialized MHA extension, install a CUDA toolkit version 12 or later whose major version matches `torch.version.cuda`. The source checkout pins the CUTLASS headers.
